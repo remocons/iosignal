@@ -78,6 +78,7 @@
     "devices/examples/lamp.device.js",
     "devices/examples/relay4.device.json",
     "devices/examples/thermo.device.js",
+    "devices/runner/core.js",
     "devices/runner/device-runner.js",
     "devices/runner/lib.js",
     "devices/shared/command.js",
@@ -115,7 +116,8 @@
     "test/devices/discovery-rules.test.mjs",
     "test/devices/discovery.test.mjs",
     "test/devices/e2e-session.test.mjs",
-    "test/devices/media.test.mjs"
+    "test/devices/media.test.mjs",
+    "test/devices/runner-core.test.mjs"
   ],
   "dist": [
     "dist/browser/esm/broker.js",
@@ -146,6 +148,7 @@
     "dist/devices/examples/lamp.device.js",
     "dist/devices/examples/relay4.device.json",
     "dist/devices/examples/thermo.device.js",
+    "dist/devices/runner/core.js",
     "dist/devices/runner/device-runner.js",
     "dist/devices/runner/lib.js",
     "dist/devices/shared/command.js",
