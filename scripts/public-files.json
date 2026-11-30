@@ -81,6 +81,7 @@
     "devices/shared/state.js",
     "devices/shared/typeName.js",
     "devices/shared/view.js",
+    "devices/device.js",
     "devices/runner/core.js",
     "devices/runner/device-runner.js",
     "devices/runner/lib.js",
@@ -110,6 +111,7 @@
     "test/devices/discovery.test.mjs",
     "test/devices/e2e-session.test.mjs",
     "test/devices/media.test.mjs",
+    "test/devices/device.test.mjs",
     "test/devices/runner-core.test.mjs"
   ],
   "dist": [
@@ -144,6 +146,7 @@
     "dist/devices/shared/state.js",
     "dist/devices/shared/typeName.js",
     "dist/devices/shared/view.js",
+    "dist/devices/device.js",
     "dist/devices/runner/core.js",
     "dist/devices/runner/device-runner.js",
     "dist/devices/runner/lib.js",
