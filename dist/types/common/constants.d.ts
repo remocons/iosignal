@@ -46,6 +46,9 @@ export type SIZE_LIMIT = {
     CONNECTION_CHECKER_PERIOD: number;
     CLIENT_PING_PERIOD: number;
     PONG_TIMEOUT: number;
+    ACTIVE_PING_PERIOD: number;
+    PONG_BUSY_TIMEOUT: number;
+    SEND_STALL_TIMEOUT: number;
     RECONNECT_JITTER: number;
     RECONNECT_BASE: number;
     RECONNECT_MAX: number;
@@ -60,6 +63,9 @@ export namespace SIZE_LIMIT {
     let CONNECTION_CHECKER_PERIOD: number;
     let CLIENT_PING_PERIOD: number;
     let PONG_TIMEOUT: number;
+    let ACTIVE_PING_PERIOD: number;
+    let PONG_BUSY_TIMEOUT: number;
+    let SEND_STALL_TIMEOUT: number;
     let RECONNECT_JITTER: number;
     let RECONNECT_BASE: number;
     let RECONNECT_MAX: number;

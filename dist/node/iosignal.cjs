@@ -450,6 +450,9 @@ for (let c in ENC_MODE) { ENC_MODE[ENC_MODE[c]] = c; }
  * @property {number} CONNECTION_CHECKER_PERIOD
  * @property {number} CLIENT_PING_PERIOD
  * @property {number} PONG_TIMEOUT
+ * @property {number} ACTIVE_PING_PERIOD
+ * @property {number} PONG_BUSY_TIMEOUT
+ * @property {number} SEND_STALL_TIMEOUT
  * @property {number} RECONNECT_JITTER
  * @property {number} RECONNECT_BASE
  * @property {number} RECONNECT_MAX
@@ -467,6 +470,15 @@ const SIZE_LIMIT = {
   // from the server in this time the connection is taken as dead and closed, so the client
   // reconnects. A lost Wi-Fi or mobile link may leave a socket open for many minutes otherwise.
   PONG_TIMEOUT: 15000,
+  // With pongCheck (the browser client): only a PONG answers a PING, since other messages show that
+  // the server reaches the client, not that what the client sends reaches the server. A client that
+  // sent something pings ACTIVE_PING_PERIOD after the last PONG even while messages keep coming in.
+  // While messages keep coming in, the PONG may wait behind them (a camera stream to a slow phone),
+  // so the client waits up to PONG_BUSY_TIMEOUT before it closes; with nothing coming in, PONG_TIMEOUT.
+  ACTIVE_PING_PERIOD: 20000,
+  PONG_BUSY_TIMEOUT: 60000,
+  // With pongCheck: data waiting to go out and not one byte leaving for this long closes the connection.
+  SEND_STALL_TIMEOUT: 10000,
   // Reconnecting (autoReconnect): the first attempt after a connection closes waits a random time
   // up to RECONNECT_JITTER, so the clients of a restarted server do not all return at once; each
   // further attempt without reaching ready waits RECONNECT_BASE, doubled each time up to
@@ -937,6 +949,17 @@ class IOCore extends EventEmitter {
     this.lastRxTime = Date.now();
     /** @private Time of a PING that has had no answer yet; 0 when none is pending. */
     this._pingSentAt = 0;
+    /**
+     * How a PING is answered (keepAlive()). false: anything received answers it, which shows only
+     * that the server reaches this client. true (the browser client): only a PONG answers it, a
+     * client that sent something pings while messages keep coming in, and a send that does not
+     * move is closed (see SIZE_LIMIT.ACTIVE_PING_PERIOD, PONG_BUSY_TIMEOUT, SEND_STALL_TIMEOUT).
+     * @type {boolean}
+     */
+    this.pongCheck = false;
+    /** @private With pongCheck: time of the last PONG (or of opening), and whether something besides PING/PONG went out since. */
+    this._pongAt = Date.now();
+    this._sentSinceAck = false;
     /** @private Connections closed since the last ready, and the earliest time of the next automatic attempt. */
     this._reconnectAttempts = 0;
     this._nextConnectAt = 0;
@@ -1142,18 +1165,42 @@ class IOCore extends EventEmitter {
     if (Date.now() >= this._nextConnectAt) this.keepConnection();
     if (!this.isLinkUp()) return;
     const now = Date.now();
-    // A PING the server did not answer with anything: the connection is dead although the socket
-    // still looks open (lost Wi-Fi, a sleeping phone, a NAT that dropped it). Close it; with
-    // autoReconnect the next keepAlive() connects again.
-    if (this._pingSentAt && now - this._pingSentAt > SIZE_LIMIT.PONG_TIMEOUT) {
-      this.emit('error', new Error('no reply from the server in ' + SIZE_LIMIT.PONG_TIMEOUT / 1000 + ' s; reconnecting'));
+    // A PING the server did not answer: the connection is dead although the socket still looks
+    // open (lost Wi-Fi, a sleeping phone, a NAT that dropped it), or with pongCheck dead one way.
+    // Close it; with autoReconnect the next keepAlive() connects again. Without pongCheck anything
+    // received clears _pingSentAt (onData), so this runs only when nothing came in.
+    if (this._pingSentAt) {
+      const waited = now - this._pingSentAt;
+      const quiet = now - this.lastRxTime > SIZE_LIMIT.PONG_TIMEOUT;
+      if (waited > SIZE_LIMIT.PONG_TIMEOUT && (!this.pongCheck || quiet || waited > SIZE_LIMIT.PONG_BUSY_TIMEOUT)) {
+        this.emit('error', new Error(quiet
+          ? 'no reply from the server in ' + SIZE_LIMIT.PONG_TIMEOUT / 1000 + ' s; reconnecting'
+          : 'no PONG in ' + SIZE_LIMIT.PONG_BUSY_TIMEOUT / 1000 + ' s although messages keep coming in; reconnecting'));
+        this.close();
+        return;
+      }
+    }
+    if (this.pongCheck && this.sendStalled(now)) {
+      this.emit('error', new Error('nothing went out in ' + SIZE_LIMIT.SEND_STALL_TIMEOUT / 1000 + ' s; reconnecting'));
       this.close();
       return;
     }
-    // Sending does not show the server is there, so this follows what was received.
-    if (!this._pingSentAt && now - this.lastRxTime > SIZE_LIMIT.CLIENT_PING_PERIOD) {
+    // Quiet for CLIENT_PING_PERIOD (sending does not show the server is there); with pongCheck also
+    // after sending with no PONG for ACTIVE_PING_PERIOD (receiving does not show the server gets it).
+    if (!this._pingSentAt && (now - this.lastRxTime > SIZE_LIMIT.CLIENT_PING_PERIOD ||
+        (this.pongCheck && this._sentSinceAck && now - this._pongAt > SIZE_LIMIT.ACTIVE_PING_PERIOD))) {
       this.ping();
     }
+  }
+
+  /**
+   * With pongCheck: true when data has waited to go out for SIZE_LIMIT.SEND_STALL_TIMEOUT without
+   * moving. A transport that can tell (the browser WebSocket's bufferedAmount) overrides it.
+   * @param {number} now - Date.now()
+   * @returns {boolean}
+   */
+  sendStalled(now) {
+    return false;
   }
 
   /** @private When keepAlive() may connect again after this close: see SIZE_LIMIT.RECONNECT_*. */
@@ -1240,8 +1287,9 @@ class IOCore extends EventEmitter {
    */
   onOpen() {
     this._closed = false;
-    this.lastRxTime = Date.now();
+    this.lastRxTime = this._pongAt = Date.now();
     this._pingSentAt = 0;
+    this._sentSinceAck = false;
     if (this.url.includes("wss://")) {
       this.TLS = true;
     } else {
@@ -1309,7 +1357,7 @@ class IOCore extends EventEmitter {
    */
   onData(buffer) {
     this.lastRxTime = Date.now();
-    this._pingSentAt = 0;
+    if (!this.pongCheck) this._pingSentAt = 0;
     let msgType = buffer[0];
     let decoded;
 
@@ -1360,6 +1408,9 @@ class IOCore extends EventEmitter {
         break;
 
       case IOMsg.PONG:
+        this._pingSentAt = 0;
+        this._pongAt = Date.now();
+        this._sentSinceAck = false;
         this.emit('pong');
         break;
 
@@ -1644,6 +1695,7 @@ class IOCore extends EventEmitter {
       return
     }
     // console.log(`C->[${IOMsg[ data[0]]}]`)
+    if (data[0] !== IOMsg.PING && data[0] !== IOMsg.PONG) this._sentSinceAck = true;
     this.socket_send(data);
   }
 

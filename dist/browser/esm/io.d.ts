@@ -82,6 +82,17 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
     lastRxTime: number;
     /** @private Time of a PING that has had no answer yet; 0 when none is pending. */
     private _pingSentAt;
+    /**
+     * How a PING is answered (keepAlive()). false: anything received answers it, which shows only
+     * that the server reaches this client. true (the browser client): only a PONG answers it, a
+     * client that sent something pings while messages keep coming in, and a send that does not
+     * move is closed (see SIZE_LIMIT.ACTIVE_PING_PERIOD, PONG_BUSY_TIMEOUT, SEND_STALL_TIMEOUT).
+     * @type {boolean}
+     */
+    pongCheck: boolean;
+    /** @private With pongCheck: time of the last PONG (or of opening), and whether something besides PING/PONG went out since. */
+    private _pongAt;
+    _sentSinceAck: boolean;
     /** @private Connections closed since the last ready, and the earliest time of the next automatic attempt. */
     private _reconnectAttempts;
     _nextConnectAt: number;
@@ -205,6 +216,13 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * is implemented keepConnection() in the child classes (IOWS, IOCongSocket, etc.).
      */
     keepAlive(): void;
+    /**
+     * With pongCheck: true when data has waited to go out for SIZE_LIMIT.SEND_STALL_TIMEOUT without
+     * moving. A transport that can tell (the browser WebSocket's bufferedAmount) overrides it.
+     * @param {number} now - Date.now()
+     * @returns {boolean}
+     */
+    sendStalled(now: number): boolean;
     /** @private When keepAlive() may connect again after this close: see SIZE_LIMIT.RECONNECT_*. */
     private scheduleReconnect;
     /** @private True from the socket opening until it closes (any state a server message can arrive in). */
@@ -490,11 +508,6 @@ declare class IO extends IOCore {
      */
     static version: string;
     /**
-     * The binary type for WebSocket messages.
-     * @type {string}
-     */
-    static binaryType: string;
-    /**
      * The Boho library instance.
      * @type {typeof Boho}
      */
@@ -531,11 +544,35 @@ declare class IO extends IOCore {
      * @type {number}
      */
     static webSocketCount: number;
-    boundBrowserVisiblePing: () => void;
     /**
-     * Pings the server when the browser tab becomes visible.
+     * After the page comes back (onPageReturn), a ready connection that received nothing for this
+     * long is checked with a ping.
+     * @type {number}
      */
-    browserVisiblePing(): void;
+    static resumeQuietMs: number;
+    /**
+     * How long the check after the page comes back waits for the server's pong before it replaces
+     * the connection.
+     * @type {number}
+     */
+    static resumePingTimeoutMs: number;
+    /** @private sendStalled(): bytes that had left the socket, and since when that number has not moved. */
+    private _drained;
+    _stalledSince: number;
+    boundPageReturn: () => void;
+    boundPageShow: (event: any) => void;
+    /**
+     * Runs when the page comes back: the tab becomes visible (a phone unlocked, an app reopened), a
+     * page returns from the back-forward cache, or the network comes back online. In the background
+     * the socket often died and the reconnect delay grew (timers are throttled there), so:
+     * - not connected and no attempt under way: connect now, with the reconnect delay reset;
+     * - ready but nothing received for resumeQuietMs: ping, and with no pong in
+     *   resumePingTimeoutMs replace the connection (it may have died while the phone slept).
+     * A stopped client (stop()) is left alone.
+     */
+    onPageReturn(): void;
+    /** @private Connects now and starts the reconnect delay over (see IOCore.scheduleReconnect). */
+    private reconnectNow;
     /**
      * Keeps the connection alive by re-connecting if closed.
      */
@@ -553,15 +590,10 @@ declare class IO extends IOCore {
      */
     createConnection(url: string): void;
     /**
-     * Handles incoming WebSocket messages (arraybuffer type).
+     * Handles incoming WebSocket messages.
      * @param {MessageEvent} event - The WebSocket message event.
      */
     onWebSocketMessage(event: MessageEvent): void;
-    /**
-     * Handles incoming WebSocket messages (blob type).
-     * @param {MessageEvent} event - The WebSocket message event.
-     */
-    onWebSocketMessageBlob(event: MessageEvent): Promise<void>;
     /**
      * Sends data over the WebSocket. Data is dropped while the socket is not open.
      * @param {BufferSource} data - The data to send.

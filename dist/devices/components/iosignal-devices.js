@@ -60,6 +60,7 @@ cardStyle.replaceSync(`
   .where { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--_muted); font-size: 12px; }
   .broker { min-width: 0; overflow-wrap: anywhere; }
   .broker code { color: var(--_text); }
+  .where[hidden], .broker[hidden] { display: none; }
   .network { display: flex; }
   .network[hidden] { display: none; }
   .network button { min-height: 26px; padding: 0 9px; font-size: 12px; border-radius: 0; }
@@ -250,8 +251,11 @@ class DeviceCard extends HTMLElement {
     this.device = device
     this.virtual = virtual
     const root = this.shadowRoot
-    root.querySelector('#broker').textContent = broker || '알 수 없음'
+    // No broker address to show (io-server's page, remocon.kr): hide the line rather than print "unknown".
+    root.querySelector('#broker').textContent = broker || ''
+    root.querySelector('.broker').hidden = !broker
     root.querySelector('.network').hidden = !virtual
+    root.querySelector('.where').hidden = !broker && !virtual
     for (const button of root.querySelectorAll('[data-network]')) {
       const active = button.dataset.network === device.network
       button.classList.toggle('active', active)

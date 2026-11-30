@@ -1,4 +1,4 @@
-// The device rules folder (devices/): files that load in Node, the official types, the example devices,
+// The device rules folder (devices/): files that load in Node, the official types,
 // and the places where an application adds widgets, pictures and types of its own.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,8 +20,9 @@ test('the rules load in Node from one entry', () => {
   }
 });
 
-test('components and the runner parse; they import only files of this folder and the host client', () => {
-  for (const dir of ['components', 'runner']) {
+// The virtual device runner and the virtual devices are kept with the device studio since 2026-11-30.
+test('components parse; they import only files of this folder and the host client', () => {
+  for (const dir of ['components']) {
     for (const file of files(dir)) {
       execFileSync(process.execPath, ['--check', path.join(devices, dir, file)]);
       const text = fs.readFileSync(path.join(devices, dir, file), 'utf8');
@@ -41,13 +42,6 @@ test('every official type file is a valid screen and is listed in index.json', (
     const checked = validateSchema(JSON.parse(fs.readFileSync(path.join(devices, 'types', file), 'utf8')), { requireType: true });
     assert.equal(checked.ok, true, `${file}: ${checked.errors?.join('; ')}`);
     assert.ok(listed.has(file.replace(/\.json$/, '')), `${file} is not in index.json`);
-  }
-});
-
-test('the example devices are valid device files', () => {
-  for (const file of files('examples')) {
-    const out = execFileSync(process.execPath, [path.join(devices, 'runner', 'device-runner.js'), '--inspect', path.join(devices, 'examples', file)], { encoding: 'utf8' });
-    assert.equal(JSON.parse(out).ok, true, `${file}: ${out}`);
   }
 });
 
@@ -80,7 +74,7 @@ test('an application can add a widget and a picture kind; unknown ones are still
 });
 
 test('public device files never import the private folder', () => {
-  for (const dir of ['shared', 'components', 'runner']) {
+  for (const dir of ['shared', 'components']) {
     for (const file of files(dir)) {
       const text = fs.readFileSync(path.join(devices, dir, file), 'utf8');
       assert.doesNotMatch(text, /(?:from|import)\s*\(?\s*['"][^'"]*\/private\//, `${dir}/${file}`);
@@ -98,11 +92,49 @@ test('public device files and tests name no private repository or path', () => {
   const pattern = new RegExp(['_iosig' + 'nal', 'agent-' + 'work', 'remocon' + '_kr', 'mon_' + 'remocon', '/Us' + 'ers/'].join('|'));
   const tests = path.join(devices, '..', 'test', 'devices');
   const checked = [
-    ...['shared', 'components', 'runner', 'examples', 'types', 'conformance'].flatMap(dir => files(dir).map(file => path.join(devices, dir, file))),
+    ...['shared', 'components', 'types', 'conformance'].flatMap(dir => files(dir).map(file => path.join(devices, dir, file))),
     ...fs.readdirSync(tests).map(file => path.join(tests, file)),
   ];
   for (const file of checked) assert.doesNotMatch(fs.readFileSync(file, 'utf8'), pattern, file);
 });
+
+test('applyCommand: all=N changes the channel keys r1.., s1.. only', async () => {
+  const { applyCommand, isChannelKey } = await import('../../devices/shared/simulate.js')
+  assert.deepEqual(applyCommand({ r1: '0', r2: '1', r3: '0' }, 'all=1').state, { r1: '1', r2: '1', r3: '1' })
+  assert.deepEqual(applyCommand({ s1: '1', s2: '1' }, 'all=0').state, { s1: '0', s2: '0' })
+  // iris.1: the LED switches s1.. are channels; brightness b1 and colour c1 are not, even when b1 is 1.
+  assert.deepEqual(applyCommand({ on: '1', s1: '1', b1: '1', c1: '#ff0000' }, 'all=0').state, { on: '1', s1: '0', b1: '1', c1: '#ff0000' })
+  // iris.2: hue and brightness are never channels, whatever their value.
+  const iris2 = { on: '1', h: '0', b: '1', h1: '0', b1: '1' }
+  assert.deepEqual(applyCommand(iris2, 'all=1'), { state: iris2, changed: false })
+  // Other names are not channels: led1 (before 2026-11-29 it was one).
+  assert.deepEqual(applyCommand({ led1: '0', led2: '1' }, 'all=1'), { state: { led1: '0', led2: '1' }, changed: false })
+  // A device without channels keeps its state (a controller sends on/off to it instead).
+  assert.deepEqual(applyCommand({ on: '0' }, 'all=1'), { state: { on: '0' }, changed: false })
+  assert.deepEqual(applyCommand({ r1: '0' }, 'all=2'), { state: { r1: '0' }, changed: false })
+  assert.deepEqual(['r1', 's8', 's12', 'b1', 'h1', 'led1', 'r', 'R1', 'r123'].map(isChannelKey), [true, true, true, false, false, false, false, false, false])
+})
+
+test('applySpec: the standard result held to a state key spec', async () => {
+  const { applyCommand, applySpec } = await import('../../devices/shared/simulate.js')
+  const spec = { on: { kind: 'bool' }, level: { kind: 'int', min: 0, max: 100 }, color: { kind: 'color' }, mode: { kind: 'enum', values: ['a', 'b'] }, mem: { kind: 'int', readOnly: true }, t: { kind: 'number', min: -20, max: 50 } }
+  const start = { on: '1', level: '60', color: '#ffb000', mode: 'a', mem: '100', t: '23.5' }
+  const run = cmd => applySpec(applyCommand(start, cmd).state, start, spec)
+  assert.equal(run('level=150').level, '100')
+  assert.equal(run('level=-5').level, '0')
+  assert.equal(run('level=abc').level, '60')
+  assert.equal(run('level=42.6').level, '43')
+  assert.equal(run('on=off').on, '0')
+  assert.equal(run('on=maybe').on, '1')
+  assert.equal(run('color=#AABBCC').color, '#aabbcc')
+  assert.equal(run('color=red').color, '#ffb000')
+  assert.equal(run('mode=c').mode, 'a')
+  assert.equal(run('mem=1').mem, '100')
+  assert.equal(run('t=23.75').t, '23.75')
+  assert.equal(run('t=99').t, '50')
+  assert.deepEqual(applySpec({ x: '1' }, {}, spec), { x: '1' }, 'keys outside the spec stay')
+  assert.equal(applySpec(run('level=150'), start, undefined).level, '100')
+})
 
 test('applyCommand: ? changes nothing (state check)', async () => {
   const { applyCommand } = await import('../../devices/shared/simulate.js')

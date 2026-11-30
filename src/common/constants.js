@@ -59,6 +59,9 @@ for (let c in ENC_MODE) { ENC_MODE[ENC_MODE[c]] = c }
  * @property {number} CONNECTION_CHECKER_PERIOD
  * @property {number} CLIENT_PING_PERIOD
  * @property {number} PONG_TIMEOUT
+ * @property {number} ACTIVE_PING_PERIOD
+ * @property {number} PONG_BUSY_TIMEOUT
+ * @property {number} SEND_STALL_TIMEOUT
  * @property {number} RECONNECT_JITTER
  * @property {number} RECONNECT_BASE
  * @property {number} RECONNECT_MAX
@@ -76,6 +79,15 @@ export const SIZE_LIMIT = {
   // from the server in this time the connection is taken as dead and closed, so the client
   // reconnects. A lost Wi-Fi or mobile link may leave a socket open for many minutes otherwise.
   PONG_TIMEOUT: 15000,
+  // With pongCheck (the browser client): only a PONG answers a PING, since other messages show that
+  // the server reaches the client, not that what the client sends reaches the server. A client that
+  // sent something pings ACTIVE_PING_PERIOD after the last PONG even while messages keep coming in.
+  // While messages keep coming in, the PONG may wait behind them (a camera stream to a slow phone),
+  // so the client waits up to PONG_BUSY_TIMEOUT before it closes; with nothing coming in, PONG_TIMEOUT.
+  ACTIVE_PING_PERIOD: 20000,
+  PONG_BUSY_TIMEOUT: 60000,
+  // With pongCheck: data waiting to go out and not one byte leaving for this long closes the connection.
+  SEND_STALL_TIMEOUT: 10000,
   // Reconnecting (autoReconnect): the first attempt after a connection closes waits a random time
   // up to RECONNECT_JITTER, so the clients of a restarted server do not all return at once; each
   // further attempt without reaching ready waits RECONNECT_BASE, doubled each time up to

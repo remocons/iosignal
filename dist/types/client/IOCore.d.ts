@@ -76,6 +76,17 @@ export class IOCore extends EventEmitter<string | symbol, any> {
     lastRxTime: number;
     /** @private Time of a PING that has had no answer yet; 0 when none is pending. */
     private _pingSentAt;
+    /**
+     * How a PING is answered (keepAlive()). false: anything received answers it, which shows only
+     * that the server reaches this client. true (the browser client): only a PONG answers it, a
+     * client that sent something pings while messages keep coming in, and a send that does not
+     * move is closed (see SIZE_LIMIT.ACTIVE_PING_PERIOD, PONG_BUSY_TIMEOUT, SEND_STALL_TIMEOUT).
+     * @type {boolean}
+     */
+    pongCheck: boolean;
+    /** @private With pongCheck: time of the last PONG (or of opening), and whether something besides PING/PONG went out since. */
+    private _pongAt;
+    _sentSinceAck: boolean;
     /** @private Connections closed since the last ready, and the earliest time of the next automatic attempt. */
     private _reconnectAttempts;
     _nextConnectAt: number;
@@ -199,6 +210,13 @@ export class IOCore extends EventEmitter<string | symbol, any> {
      * is implemented keepConnection() in the child classes (IOWS, IOCongSocket, etc.).
      */
     keepAlive(): void;
+    /**
+     * With pongCheck: true when data has waited to go out for SIZE_LIMIT.SEND_STALL_TIMEOUT without
+     * moving. A transport that can tell (the browser WebSocket's bufferedAmount) overrides it.
+     * @param {number} now - Date.now()
+     * @returns {boolean}
+     */
+    sendStalled(now: number): boolean;
     /** @private When keepAlive() may connect again after this close: see SIZE_LIMIT.RECONNECT_*. */
     private scheduleReconnect;
     /** @private True from the socket opening until it closes (any state a server message can arrive in). */
