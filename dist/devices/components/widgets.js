@@ -2,7 +2,7 @@
 // schema) and a state, and raises a bubbling 'command' event with the command text.
 import { renderCommand, createThrottle } from '../shared/command.js'
 import { isTruthy } from '../shared/state.js'
-import { textCommand } from '../shared/schema.js'
+import { textCommand, fillState } from '../shared/schema.js'
 import { base } from './tokens.css.js'
 import { SESSION_NOTES } from '../shared/e2eSession.js'
 
@@ -368,9 +368,11 @@ define('io-controls', class extends HTMLElement {
   set controls(controls) {
     this.#controls = controls ?? []
     this.shadowRoot.replaceChildren(styleOf(), ...this.#controls.map(spec => this.element(spec)))
+    this.#state = fillState(this.#controls, this.#state)
     this.push()
   }
-  set state(state) { this.#state = state ?? {}; this.push() }
+  // A compact state (iris.2 h=30;b=50) is filled from each widget's fallback key.
+  set state(state) { this.#state = fillState(this.#controls, state ?? {}); this.push() }
   set disabled(disabled) { this.#disabled = disabled; this.push() }
   element(spec) {
     if (spec.widget === 'section' && spec.collapsed) {

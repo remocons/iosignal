@@ -5,8 +5,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { checkDefinition, describeDefinition, runDevice, signalE2EPacket } from '../../devices/runner/core.js';
+import { checkDefinition, describeDefinition, runDevice, signalE2EPacket, uiBroker } from '../../devices/runner/core.js';
 import { DeviceScanner } from '../../devices/shared/discovery.js';
+
+test('uiBroker(): $ui leaves out a broker other clients cannot reach', () => {
+  for (const url of ['ws://127.0.0.1:7777', 'ws://localhost:7777/ws', 'ws://[::1]:19080/ws', 'cong://127.0.0.1:55488', 'ws://0.0.0.0:7777', null, '', 'not a url']) {
+    assert.equal(uiBroker(url), undefined, String(url));
+  }
+  for (const url of ['ws://192.168.0.7:7777', 'wss://io.iosignal.net/ws', 'cong://10.0.0.5:55488']) assert.equal(uiBroker(url), url);
+});
 
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)));
 const api = await import(pkg.private ? '../../index.js' : 'iosignal');
@@ -59,7 +66,7 @@ test('a device runs, is found, answers commands and ?, and stops', async t => {
   assert.ok(await until(() => (found = scanner.devices.get(io.cid)) && found.name && found.state), 'found by DeviceScanner');
   assert.equal(found.name, '시험 조명');
   assert.equal(found.type, 'light.1');
-  assert.ok(sent.some(([dir, tag, value]) => dir === 'out' && tag === `${io.cid}@$ui` && value.includes(`broker=${url}`)), '$ui with the broker');
+  assert.ok(sent.some(([dir, tag, value]) => dir === 'out' && tag === `${io.cid}@$ui` && !value.includes('broker=')), '$ui without a loopback broker');
 
   scanner.command(io.cid, 'on');
   assert.ok(await until(() => found.state === 'on=1'), 'standard handling');
@@ -86,6 +93,14 @@ test('command(): the host hands a command over itself, also before the client is
   assert.equal(running.device.state.on, '1')
   assert.deepEqual(handled.map(h => [h.command, h.by]), [['on', 'applyCommand']])
   assert.equal(metas.at(-1).state.on, '1')
+  await running.stop()
+})
+
+test('device.set(): a key set to undefined or null is removed', async () => {
+  const io = new api.IO()
+  const running = runDevice({ name: '압축:시험', type: 'iris.2', state: { on: '1', h: '30', h1: '10', b1: '5' } }, io, {})
+  running.device.set({ h: '40', h1: undefined, b1: null })
+  assert.deepEqual(running.device.state, { on: '1', h: '40' })
   await running.stop()
 })
 

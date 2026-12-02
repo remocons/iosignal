@@ -140,3 +140,14 @@ test('applyCommand: ? changes nothing (state check)', async () => {
   const { applyCommand } = await import('../../devices/shared/simulate.js')
   assert.deepEqual(applyCommand({ on: '1' }, '?'), { state: { on: '1' }, changed: false })
 })
+
+test('validateSchema: fallback only on a widget with a key, naming another key', () => {
+  const screen = control => validateSchema({ schema: 1, controls: [control] })
+  assert.equal(screen({ widget: 'slider', key: 'h1', fallback: 'h' }).schema.controls[0].fallback, 'h')
+  assert.equal(screen({ widget: 'slider', key: 'h1', fallback: 'h1' }).ok, false)
+  assert.equal(screen({ widget: 'slider', key: 'h1', fallback: '1x' }).ok, false)
+  assert.equal(screen({ widget: 'button', cmd: 'on', fallback: 'h' }).ok, false)
+  // The type file itself
+  const iris = JSON.parse(fs.readFileSync(new URL('../../devices/types/iris.2.json', import.meta.url), 'utf8'))
+  assert.equal(validateSchema(iris, { requireType: true }).ok, true)
+})

@@ -194,7 +194,37 @@ function normalizeControl(input, errors, path, depth, counter) {
 				.filter(Boolean);
 			break;
 	}
+	// fallback: 장치가 이 키를 보내지 않으면 읽을 다른 상태 키 (압축 상태, fillState).
+	// 예) iris.2의 h1은 없으면 h: 네 LED가 같은 값이면 장치가 h, b만 보낸다.
+	if (input.fallback !== undefined) {
+		if (!out.key) errors.push(`${path}.fallback: key가 있는 위젯에만 씁니다.`);
+		else if (typeof input.fallback !== 'string' || !KEY.test(input.fallback) || input.fallback === out.key) errors.push(`${path}.fallback: key와 다른 상태 키여야 합니다.`);
+		else out.fallback = input.fallback;
+	}
 	return out;
+}
+
+/**
+ * 압축 상태를 펼친다: 상태에 없는 위젯 키를 그 위젯의 fallback 키 값으로 채운 사본.
+ * 장치는 같은 값을 되풀이하지 않고 보낼 수 있고(iris.2의 h=30;b=50), 위젯은 모든 키를 본다.
+ * 한 단계만 따라가며 fallback에도 값이 없으면 비워 둔다.
+ * @param {object[]} controls 검증된 스키마의 controls
+ * @param {Record<string,string>} state parseState 결과
+ */
+export function fillState(controls, state) {
+	const source = state ?? {};
+	let out = null;
+	const walk = (list) => {
+		for (const spec of list ?? []) {
+			if (spec.children) walk(spec.children);
+			else if (spec.fallback && source[spec.key] === undefined && source[spec.fallback] !== undefined) {
+				out ??= { ...source };
+				out[spec.key] = source[spec.fallback];
+			}
+		}
+	};
+	walk(controls);
+	return out ?? source;
 }
 
 /**

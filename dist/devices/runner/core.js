@@ -82,7 +82,8 @@ const bytes = data => globalThis.Buffer ? globalThis.Buffer.from(data.buffer ?? 
  *   meta(data)                { id, cid, link, broker, state, recent, authFailed? } on every change
  *   signal(dir, tag, value)   'out': each signal the device sends (tag with its CID); 'in': '#search' and commands
  *   handled({ command, by, before, state })  after a command: by 'onCommand' or 'applyCommand'
- *   brokerUrl()               the broker for $ui broker= and meta.broker, or null to leave it out
+ *   brokerUrl()               the broker for meta.broker and $ui broker=, or null to leave it out
+ *                             ($ui leaves out a loopback address: other clients cannot reach it, see uiBroker)
  *   e2eKey                    the E2E key set on the card (device.e2eKey); setE2eKey() changes it
  *   loginId                   the login ID, for the message when the login fails
  *   spec                      state key spec { key: { kind, min, max, values, readOnly } } (IODev contract.state):
@@ -91,6 +92,18 @@ const bytes = data => globalThis.Buffer ? globalThis.Buffer.from(data.buffer ?? 
  *   command(text): a command handed over by the host itself, handled as one from the broker (also while the
  *   client is not connected: the state changes and meta reports it; $state goes out once connected)
  */
+// The broker for $ui broker=, or undefined to leave the key out. $ui is kept on the broker and read by every app
+// that finds the device, so a loopback address (a device next to io-server, in its container or IOSignal Desktop)
+// would point those apps at themselves. The host still gets it in meta.broker.
+export function uiBroker(url) {
+  if (!url) return undefined
+  let host
+  try { host = new URL(url).hostname } catch { return undefined }
+  host = host.replace(/^\[|\]$/g, '').toLowerCase()
+  const loopback = host === 'localhost' || host.endsWith('.localhost') || /^127\./.test(host) || host === '::1' || host === '0.0.0.0'
+  return loopback ? undefined : url
+}
+
 export function runDevice(definition, io, hooks = {}) {
   const log = (level, ...args) => hooks.log?.(level, ...args)
   const brokerUrl = () => hooks.brokerUrl?.() ?? null
@@ -120,8 +133,10 @@ export function runDevice(definition, io, hooks = {}) {
     get cid() { return io.cid },
     get e2eKey() { return e2eKey },
     io,
+    // A key set to undefined or null is removed (a compact state leaves out what the app fills in).
     set(patch) {
       state = { ...state, ...patch }
+      for (const key of Object.keys(patch ?? {})) if (patch[key] == null) delete state[key]
       device.publish()
     },
     publish() {
@@ -188,7 +203,7 @@ export function runDevice(definition, io, hooks = {}) {
     if (schema) send(tag('panel'), JSON.stringify(schema))
     if (view) send(tag('view'), JSON.stringify(view))
     send(tag('name'), formatName(parseName(definition.name)))
-    send(tag('ui'), formatUi({ type, ui, panel: Boolean(schema), view: Boolean(view), broker: brokerUrl() ?? undefined }))
+    send(tag('ui'), formatUi({ type, ui, panel: Boolean(schema), view: Boolean(view), broker: uiBroker(brokerUrl()) }))
     // The shared state of a group is left alone on boot: a new member must not reset it.
     if (!channel) send(tag('state'), formatState(state))
     send('#notify', deviceId())
