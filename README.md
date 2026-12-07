@@ -185,7 +185,7 @@ for more options.
 | `io.call(service, command, ...args)` | Make an RPC request |
 | `io.subscribe(tag)` / `io.unsubscribe(tag)` | Subscribe / unsubscribe |
 | `io.signal(tag, ...args)` | Publish or send a direct message |
-| `await io.deliver(tag, ...args)` | Send like `signal()` and get the server's delivery result (a server from 10.17.0) |
+| `await io.deliver(tag, ...args)` | Send like `signal()` and get the server's delivery result (a server from 10.18.0) |
 | `io.on(tag, handler)` | Register an event handler |
 | `io.listen(tag, handler)` | Register a handler; remember subscriptions for non-direct tags |
 | `io.ping()` | Ping the server; receive the protocol `pong` event |
