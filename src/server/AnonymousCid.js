@@ -1,10 +1,13 @@
 // Anonymous CIDs made from the client's address, and resuming one after a reconnect
 // (server option anonymousCid, mode 'address').
 //
-// CID: '?' + 10 lowercase Crockford base32 characters of scramble(IPv4 4 bytes ‖ index u16 LE).
-// The scramble is a keyed permutation of 48 bits (Feistel, 4 rounds, halves of 24 bits; the round
-// function is the first 3 bytes of HMAC-SHA256(secret, [round] ‖ half)), so the server can read the
-// address and the index back from a CID and nobody else can. Clients treat the CID as a plain string.
+// CID: '?' + 9 lowercase Crockford base32 characters (10 in all) of scramble(IPv4 32 bits ‖ index 13 bits).
+// The scramble is a keyed permutation of 45 bits: a Feistel network of 4 rounds over the upper 22 and the
+// lower 23 bits. Rounds 0 and 2 change the upper part, 1 and 3 the lower one, by XOR with the low bits of
+// the first 3 bytes (big endian) of HMAC-SHA256(secret, [round] ‖ the other part as 3 bytes big endian).
+// So the server can read the address and the index back from a CID and nobody else can. Clients treat the
+// CID as a plain string. 10 characters is the longest CID that IOSignal Arduino up to 5.0.0 takes.
+// As bytes (the resume ID) the 45 bits are a big endian number in 6 bytes, three zero bits in front.
 //
 // Resume: a client that asked for CAPS.RESUME gets CID_KEY [0xCA][id 6 bytes][key 22 bytes] after
 // CID_RES. When it connects again it logs in (Boho) with the 8-byte ID '?' ‖ id ‖ 0 and that key and
@@ -15,67 +18,76 @@ import Boho from 'boho'
 import { IOMsg, CAPS } from '../common/constants.js'
 
 const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz'
-const ROUNDS = 4
-const INDEXES = 0x10000
+const CID_CHARS = 9
+const INDEX_BITS = 13
+const INDEXES = 2 ** INDEX_BITS // 8192 CIDs for one address
+const LOW = 2 ** 23           // the lower part is below this
+const UPPER_MASK = 2 ** 22 - 1
+const LOWER_MASK = LOW - 1
+const CID_VALUES = 2 ** 45
 const SWEEP_MS = 60 * 1000
 const MAX_ADDRESS_COUNTERS = 100000
 
 /** First byte of a resume login ID. No registered login ID may start with it (checkLoginId). */
 export const RESUME_ID_MARK = 0x3F // '?'
 
-function roundValue(secret, round, half) {
-  return createHmac('sha256', secret).update(Buffer.from([round, half[0], half[1], half[2]])).digest()
+function roundValue(secret, round, part) {
+  return createHmac('sha256', secret).update(Buffer.from([round, part >>> 16, part >>> 8 & 255, part & 255])).digest().readUIntBE(0, 3)
 }
 
-/** The keyed permutation of 6 bytes. @returns {Buffer} 6 bytes */
-export function scramble(secret, bytes6) {
-  let left = Buffer.from(bytes6.subarray(0, 3)), right = Buffer.from(bytes6.subarray(3, 6))
-  for (let round = 0; round < ROUNDS; round++) {
-    const f = roundValue(secret, round, right)
-    const next = Buffer.from([left[0] ^ f[0], left[1] ^ f[1], left[2] ^ f[2]])
-    left = right
-    right = next
+function permute(secret, bytes6, rounds) {
+  const value = bytes6.readUIntBE(0, 6)
+  let upper = Math.floor(value / LOW), lower = value % LOW
+  for (const round of rounds) {
+    if (round % 2 === 0) upper ^= roundValue(secret, round, lower) & UPPER_MASK
+    else lower ^= roundValue(secret, round, upper) & LOWER_MASK
   }
-  return Buffer.concat([left, right])
+  return bytesOf(upper * LOW + lower)
+}
+
+function bytesOf(value) {
+  const bytes = Buffer.alloc(6)
+  bytes.writeUIntBE(value, 0, 6)
+  return bytes
+}
+
+/** The keyed permutation of a 45-bit number in 6 bytes. @returns {Buffer} 6 bytes */
+export function scramble(secret, bytes6) {
+  return permute(secret, bytes6, [0, 1, 2, 3])
 }
 
 /** The inverse of scramble(). @returns {Buffer} 6 bytes */
 export function unscramble(secret, bytes6) {
-  let left = Buffer.from(bytes6.subarray(0, 3)), right = Buffer.from(bytes6.subarray(3, 6))
-  for (let round = ROUNDS - 1; round >= 0; round--) {
-    const f = roundValue(secret, round, left)
-    const previous = Buffer.from([right[0] ^ f[0], right[1] ^ f[1], right[2] ^ f[2]])
-    right = left
-    left = previous
-  }
-  return Buffer.concat([left, right])
+  return permute(secret, bytes6, [3, 2, 1, 0])
 }
 
-/** 6 bytes (a 48-bit big endian number, two zero bits in front) → '?' + 10 characters. */
+/** The plain 6 bytes of an address and its index. */
+export function addressBytes(ip4, index) {
+  return bytesOf(Buffer.from(ip4).readUInt32BE(0) * INDEXES + index)
+}
+
+/** 6 bytes (a 45-bit big endian number) → '?' + 9 characters, or null when it is over 45 bits. */
 export function cidOfBytes(bytes6) {
-  let value = 0n
-  for (const byte of bytes6) value = value << 8n | BigInt(byte)
+  let value = Buffer.from(bytes6).readUIntBE(0, 6)
+  if (value >= CID_VALUES) return null
   let cid = ''
-  for (let i = 0; i < 10; i++) {
-    cid = ALPHABET[Number(value & 31n)] + cid
-    value >>= 5n
+  for (let i = 0; i < CID_CHARS; i++) {
+    cid = ALPHABET[value % 32] + cid
+    value = Math.floor(value / 32)
   }
   return '?' + cid
 }
 
-/** '?' + 10 characters → 6 bytes, or null when it is not such a CID. */
+/** '?' + 9 characters → 6 bytes, or null when it is not such a CID. */
 export function bytesOfCid(cid) {
-  if (typeof cid !== 'string' || cid.length !== 11 || cid[0] !== '?') return null
-  let value = 0n
-  for (let i = 1; i < 11; i++) {
+  if (typeof cid !== 'string' || cid.length !== 1 + CID_CHARS || cid[0] !== '?') return null
+  let value = 0
+  for (let i = 1; i <= CID_CHARS; i++) {
     const digit = ALPHABET.indexOf(cid[i])
     if (digit < 0) return null
-    value = value << 5n | BigInt(digit)
+    value = value * 32 + digit
   }
-  if (value >> 48n) return null
-  const bytes = Buffer.alloc(6)
-  for (let i = 5; i >= 0; i--) { bytes[i] = Number(value & 255n); value >>= 8n }
-  return bytes
+  return bytesOf(value)
 }
 
 /** 'a.b.c.d' → 4 bytes, or null when it is not an IPv4 address. */
@@ -92,15 +104,16 @@ export function ipv4Bytes(ip) {
 }
 
 export function addressCid(secret, ip4, index) {
-  return cidOfBytes(scramble(secret, Buffer.from([ip4[0], ip4[1], ip4[2], ip4[3], index & 255, index >>> 8 & 255])))
+  return cidOfBytes(scramble(secret, addressBytes(ip4, index)))
 }
 
 /** What an operator may read back from a CID of this server: { ip, index }, or null. */
 export function readAddressCid(secret, cid) {
   const bytes = bytesOfCid(cid)
   if (!bytes) return null
-  const plain = unscramble(secret, bytes)
-  return { ip: `${plain[0]}.${plain[1]}.${plain[2]}.${plain[3]}`, index: plain[4] | plain[5] << 8 }
+  const plain = unscramble(secret, bytes).readUIntBE(0, 6)
+  const ip = Math.floor(plain / INDEXES)
+  return { ip: `${ip >>> 24}.${ip >>> 16 & 255}.${ip >>> 8 & 255}.${ip & 255}`, index: plain % INDEXES }
 }
 
 export class AnonymousCid {

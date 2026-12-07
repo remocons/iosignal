@@ -508,9 +508,7 @@ export class RemoteCore {
           }
 
           if (!this.cid) {
-            // A one-byte CID_REQ is an old client. IOSignal Arduino up to 5.0.0 drops a CID of 11 characters
-            // (its check is len < 12 with the type byte) and never gets ready: it gets the short random CID.
-            const cid = this.manager.issueAnonymousCid(message.byteLength >= 5 ? this : null)
+            const cid = this.manager.issueAnonymousCid(this)
             if (!cid) {
               console.log('anonymous CID space exhausted')
               this.close()

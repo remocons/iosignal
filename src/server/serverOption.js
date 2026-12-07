@@ -52,10 +52,9 @@ export const serverOption = {
     rxSkipNotice: true,
   },
   // Anonymous CIDs. mode 'random' (default): '?' + 4 random characters, new on every connection.
-  // mode 'address': '?' + 10 characters made from the client's IPv4 address and a per-address index with
+  // mode 'address': '?' + 9 characters made from the client's IPv4 address and a per-address index with
   // secret (required: a string or bytes of 16 bytes or more; changing it changes every anonymous CID).
-  // An old client (a one-byte CID_REQ: IOSignal Arduino before 9) gets a random CID in either mode: some of
-  // them cannot take 11 characters.
+  // One address has 8192 such CIDs; when all are in use, and for an address that is not IPv4, the CID is random.
   // resume (address mode only): a client that asks for it gets a key and takes its CID back when it
   // connects again from the same address within graceMs; subscribers of the CID's tags stay meanwhile.
   // maxReservedPerAddress: CIDs kept for disconnected clients of one address (null: no limit).

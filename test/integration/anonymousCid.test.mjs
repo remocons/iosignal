@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url)));
 const variants = [[pkg.private ? 'source' : 'esm', await import(pkg.private ? '../../index.js' : 'iosignal')]];
 if (!pkg.private) variants.push(['cjs', createRequire(import.meta.url)('iosignal')]);
-const { scramble, unscramble, addressCid, readAddressCid, cidOfBytes, bytesOfCid, AnonymousCid } =
+const { scramble, unscramble, addressBytes, addressCid, readAddressCid, cidOfBytes, bytesOfCid, AnonymousCid } =
   await import('../../src/server/AnonymousCid.js');
 const vectors = JSON.parse(readFileSync(new URL('../fixtures/anonymous-cid-vectors.json', import.meta.url)));
 
@@ -72,7 +72,7 @@ test('scramble: the shared test values, both ways', () => {
   const secret = Buffer.from(vectors.secret, 'utf8');
   for (const v of vectors.cases) {
     const [a, b, c, d] = v.ip.split('.').map(Number);
-    const plain = Buffer.from([a, b, c, d, v.index & 255, v.index >>> 8]);
+    const plain = addressBytes([a, b, c, d], v.index);
     assert.equal(scramble(secret, plain).toString('hex'), v.scrambled, `${v.ip} ${v.index}`);
     assert.equal(unscramble(secret, Buffer.from(v.scrambled, 'hex')).toString('hex'), plain.toString('hex'));
     assert.equal(addressCid(secret, [a, b, c, d], v.index), v.cid);
@@ -86,16 +86,18 @@ test('scramble: a permutation; CID text form', () => {
   for (let index = 0; index < 2000; index++) {
     for (const ip of [[10, 0, 0, 1], [10, 0, 0, 2], [203, 0, 113, 7]]) {
       const cid = addressCid(secret, ip, index);
-      assert.match(cid, /^\?[0-7][0-9a-hjkmnp-tv-z]{9}$/);
+      assert.match(cid, /^\?[0-9a-hjkmnp-tv-z]{9}$/);
       assert.ok(!seen.has(cid));
       seen.add(cid);
     }
   }
   assert.notEqual(addressCid(secret, [10, 0, 0, 1], 0), addressCid(Buffer.from(SECRET + 'x'), [10, 0, 0, 1], 0));
-  assert.equal(cidOfBytes(Buffer.alloc(6)), '?0000000000');
-  assert.equal(cidOfBytes(Buffer.alloc(6, 255)), '?7zzzzzzzzz');
-  assert.deepEqual([...bytesOfCid('?7zzzzzzzzz')], [255, 255, 255, 255, 255, 255]);
-  for (const bad of ['?abcd', '?8000000000', '?000000000i', 'x0000000000', '?00000000000', null]) assert.equal(bytesOfCid(bad), null);
+  assert.equal(cidOfBytes(Buffer.alloc(6)), '?000000000');
+  const last = [0x1f, 255, 255, 255, 255, 255];
+  assert.equal(cidOfBytes(Buffer.from(last)), '?zzzzzzzzz');
+  assert.deepEqual([...bytesOfCid('?zzzzzzzzz')], last);
+  assert.equal(cidOfBytes(Buffer.from([0x20, 0, 0, 0, 0, 0])), null); // over 45 bits
+  for (const bad of ['?abcd', '?0000000000', '?00000000i', 'x000000000', null]) assert.equal(bytesOfCid(bad), null);
 });
 
 test('issue: the index goes up per address, skips what is taken and wraps', () => {
@@ -109,14 +111,14 @@ test('issue: the index goes up per address, skips what is taken and wraps', () =
   manager.cid2remote.set(addressCid(secret, [10, 0, 0, 1], 2), {});            // online
   cids.reservations.set(addressCid(secret, [10, 0, 0, 1], 3), { tags: new Set() }); // reserved
   assert.equal(cids.issue(remote), addressCid(secret, [10, 0, 0, 1], 4));
-  cids.nextIndex.set('10.0.0.1', 65535);
-  assert.equal(cids.issue(remote), addressCid(secret, [10, 0, 0, 1], 65535));
+  cids.nextIndex.set('10.0.0.1', 8191);
+  assert.equal(cids.issue(remote), addressCid(secret, [10, 0, 0, 1], 8191));
   assert.equal(cids.issue(remote), addressCid(secret, [10, 0, 0, 1], 0));
   // Not IPv4: the caller issues a random CID.
   assert.equal(cids.issue({ ip: '::1' }), null);
   assert.equal(cids.issue({ ip: '300.1.1.1' }), null);
   // Every index taken: null.
-  for (let i = 0; i < 65536; i++) manager.cid2remote.set(addressCid(secret, [10, 0, 0, 9], i), {});
+  for (let i = 0; i < 8192; i++) manager.cid2remote.set(addressCid(secret, [10, 0, 0, 9], i), {});
   assert.equal(cids.issue({ ip: '10.0.0.9' }), null);
 });
 
@@ -136,7 +138,7 @@ for (const [format, api] of variants) {
     assert.equal(io.resumed, false);
   });
 
-  test(`${format}: address mode gives 11-character CIDs by address and index; no key without resume`, async t => {
+  test(`${format}: address mode gives 10-character CIDs by address and index; no key without resume`, async t => {
     const { server, connect, reconnect } = await fixture(t, api, address);
     const a = await connect(), b = await connect();
     assert.equal(a.cid, addressCid(Buffer.from(SECRET), [127, 0, 0, 1], 0));
@@ -385,19 +387,19 @@ for (const [format, api] of variants) {
     assert.equal(cids().reservations.size, 0);
   });
 
-  test(`${format}: a client that does not ask for RESUME gets no key, an old one a short CID; a second attempt is refused`, async t => {
+  test(`${format}: a client that does not ask for RESUME gets no key, an old one a CID it can take; a second attempt is refused`, async t => {
     const { server, url, connect, cids } = await fixture(t, api, resume);
     const plain = await connect(io => { io.wantCaps = api.CAPS.SIGNAL_RESULT; });
     // CID_REQ of one byte (IOSignal Arduino before 9). Up to 5.0.0 the board takes CID_RES only when it is
-    // shorter than 12 bytes, so an 11-character CID left it without a CID.
+    // shorter than 12 bytes: a CID of 10 characters at most.
     const old = await connect(io => { io.wantCaps = 0; });
     await sleep(30);
-    assert.match(plain.cid, /^\?[0-9a-z]{10}$/);
-    assert.match(old.cid, /^\?[0-9a-z]{4}$/);
+    assert.match(plain.cid, /^\?[0-9a-z]{9}$/);
+    assert.match(old.cid, /^\?[0-9a-z]{9}$/);
     assert.equal(cids().reservations.size, 0);
     assert.equal(plain._resume, null);
     assert.equal(old._resume, null);
-    // Messages reach the short CID as before.
+    // Messages reach it as before.
     const got = event(old, '@');
     plain.signal(old.cid + '@', 'on');
     assert.equal((await got).at(-1), 'on');
@@ -407,7 +409,7 @@ for (const [format, api] of variants) {
       const send = io.send.bind(io);
       io.send = (data, ...rest) => send(data.length === 1 && data[0] === 0xC1 ? Buffer.from([0xC1, 80, 0, 0, 0]) : data, ...rest);
     });
-    assert.match(board.cid, /^\?[0-9a-z]{10}$/);
+    assert.match(board.cid, /^\?[0-9a-z]{9}$/);
 
     // Two resume logins on one connection: the second is not even checked.
     const io = await connect();

@@ -1,48 +1,48 @@
 {
-  "about": "Anonymous CID scramble (src/server/AnonymousCid.js): 48-bit Feistel, 4 rounds (0..3), halves of 3 bytes; F = first 3 bytes of HMAC-SHA256(secret utf8, [round] || right half); input IPv4 4 bytes || index u16 LE; CID = '?' + 10 lowercase Crockford base32 characters of the 6 bytes as a big endian number.",
+  "about": "Anonymous CID scramble (src/server/AnonymousCid.js): a 45-bit number (IPv4 32 bits || index 13 bits), big endian in 6 bytes; Feistel, 4 rounds over the upper 22 and lower 23 bits: rounds 0 and 2 XOR the upper part, 1 and 3 the lower part, with the low bits of the first 3 bytes (big endian) of HMAC-SHA256(secret utf8, [round] || the other part as 3 bytes big endian); CID = '?' + 9 lowercase Crockford base32 characters.",
   "secret": "iosignal-anonymous-cid-test-secret",
   "cases": [
     {
       "ip": "0.0.0.0",
       "index": 0,
-      "scrambled": "7303c6055b07",
-      "cid": "?3k0f30apr7"
+      "scrambled": "0bead606f82e",
+      "cid": "?bxbb0dy1e"
     },
     {
       "ip": "127.0.0.1",
       "index": 0,
-      "scrambled": "1ffedf60a098",
-      "cid": "?0zzvfp184r"
+      "scrambled": "1cc93527352d",
+      "cid": "?ws4tjed9d"
     },
     {
       "ip": "127.0.0.1",
       "index": 1,
-      "scrambled": "a8b99ed449b6",
-      "cid": "?58q6fd8jdp"
+      "scrambled": "05597b1b729f",
+      "cid": "?5b5xhpwmz"
     },
     {
       "ip": "192.168.0.7",
       "index": 258,
-      "scrambled": "e941939c6971",
-      "cid": "?79869srtbh"
+      "scrambled": "0ab3195bc402",
+      "cid": "?apccnqh02"
     },
     {
       "ip": "203.0.113.9",
-      "index": 65535,
-      "scrambled": "301e298e9f10",
-      "cid": "?1g3rmrx7rg"
+      "index": 8191,
+      "scrambled": "0fcfd588da96",
+      "cid": "?fszarhpmp"
     },
     {
       "ip": "255.255.255.255",
-      "index": 65535,
-      "scrambled": "689da387968e",
-      "cid": "?38kphrf5me"
+      "index": 8191,
+      "scrambled": "0cbd2e4b8dd9",
+      "cid": "?cqmq4q3es"
     },
     {
       "ip": "8.8.8.8",
       "index": 4660,
-      "scrambled": "03d9934f97bc",
-      "cid": "?03v69mz5xw"
+      "scrambled": "1a7c60c71d17",
+      "cid": "?tfhgce78q"
     }
   ]
 }
