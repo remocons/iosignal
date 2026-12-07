@@ -179,6 +179,7 @@ io-client -c ws://localhost:8080
 | `io.call(service, command, ...args)` | RPC 요청 |
 | `io.subscribe(tag)` / `io.unsubscribe(tag)` | 태그 구독 / 해제 |
 | `io.signal(tag, ...args)` | 메시지 발행 또는 직접 송신 |
+| `await io.deliver(tag, ...args)` | `signal()`처럼 보내고 서버의 전달 결과를 받음 (10.17.0부터의 서버) |
 | `io.on(tag, handler)` | 이벤트 핸들러 등록 |
 | `io.listen(tag, handler)` | 핸들러 등록; 직접 태그 이외에는 자동 구독 설정 |
 | `io.ping()` | 서버 ping; 프로토콜 `pong` 이벤트로 응답 수신 |
