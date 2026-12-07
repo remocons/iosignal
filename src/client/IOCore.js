@@ -1,6 +1,6 @@
 import MBP from 'meta-buffer-pack'
 import { EventEmitter } from "eventemitter3";
-import { IOMsg, PAYLOAD_TYPE, SIZE_LIMIT, ENC_MODE, STATE } from '../common/constants.js'
+import { IOMsg, PAYLOAD_TYPE, SIZE_LIMIT, ENC_MODE, STATE, QUOTA_FIELDS, CAPS, SIGNAL_CODE } from '../common/constants.js'
 import { getSignalPack, decodeSignalArgs } from '../common/payload.js';
 import Boho from "boho";
 
@@ -100,7 +100,10 @@ function flushSubscriptions(io) {
 const INTERNAL_EVENTS = new Set(['open', 'close', 'closed', 'socket_data', 'change', 'error', 'message',
   'connecting', 'closing', 'server_ready', 'auth_req', 'auth_res', 'auth_fail', 'auth_clear',
   'cid_req', 'cid_res', 'ready', 'stop', 'redirecting', 'pong', 'echo', 'iam_res', 'over_size',
-  'text_message'])
+  'text_message', 'rx_skipped'])
+
+// [CID_REQ][rxLimit u32 LE: 0, no limit][caps u32 LE]; an older server reads the first five bytes only.
+const cidReq = (caps) => Buffer.from([IOMsg.CID_REQ, 0, 0, 0, 0, caps & 0xff, caps >>> 8 & 0xff, caps >>> 16 & 0xff, caps >>> 24 & 0xff])
 
 function byteToUrl(buffer) {
   //ipv4(4bytes) , port(2bytes)
@@ -225,11 +228,7 @@ export class IOCore extends EventEmitter {
      * @type {boolean}
      */
     this.TLS = false // true if protocol is wss(TLS)
-    /**
-     * Encryption mode.
-     * @type {number}
-     */
-    this.encMode = ENC_MODE.AUTO;
+    this.encMode = ENC_MODE.AUTO; // accessor below: NO also tells the server after login
     /**
      * Indicates if authentication is used.
      * @type {boolean}
@@ -263,11 +262,62 @@ export class IOCore extends EventEmitter {
     this.mid = 0  // promise message id 
 
     /**
-     * This connection's quota as told by the server (QUOTA). maxMessageBytes: largest message
-     * send() passes on; null: no limit (also until the server tells).
-     * @type {{ maxMessageBytes: number | null }}
+     * Capabilities this client asks the server for when it connects (CAPS bits). Set before the
+     * connection opens to ask for fewer; 0 sends the plain one-byte CID_REQ of older clients.
+     * @type {number}
      */
-    this.quota = { maxMessageBytes: null };
+    this.wantCaps = CAPS.SIGNAL_RESULT | CAPS.SENDER | CAPS.RX_SKIP_NOTICE | CAPS.RESUME
+    /**
+     * True when this connection took back the anonymous CID of the one before it (CAPS.RESUME): io.cid
+     * is unchanged and those who subscribed to its tags still receive them. Set before 'ready'.
+     * @type {boolean}
+     */
+    this.resumed = false
+    /**
+     * Where the resume key of an anonymous CID is kept. 'memory' (default): this object, so the CID
+     * survives a reconnect. 'session' (browsers): also over a reload of the page, through
+     * sessionStorage. The key is written there only while the page is hidden away (pagehide) and taken
+     * out when a page loads, so a duplicated tab never gets a copy and two tabs never fight for one
+     * CID. Set before the connection opens. Without sessionStorage it is the same as 'memory'.
+     * @type {'memory'|'session'}
+     */
+    this.resume = 'memory'
+    /**
+     * With resume 'session': tells the connections of one page to the same URL apart (each keeps its own
+     * key). Give each a fixed name, e.g. 'light1'; the default '' is for a page's only connection.
+     * @type {string}
+     */
+    this.resumeName = ''
+    // { id: 6 bytes, key: string } the server gave for this anonymous CID (CID_KEY).
+    this._resume = null
+    this._resumeLoaded = false  // the stored key was looked for (once per object)
+    this._resumeWatch = null    // page listeners of resume 'session'
+    this._resuming = false   // a resume login is on its way on this connection
+    this._resumeOk = false   // and it was accepted
+    /**
+     * Capabilities agreed with the server on this connection (CAPS bits); 0 with an older server and
+     * while not connected. See can().
+     * @type {number}
+     */
+    this.caps = 0
+    /**
+     * The CID that sent the direct message ('@topic') now being handled, when the server tells it
+     * (CAPS.SENDER); null otherwise and outside a handler. Read it inside the handler, before any await.
+     * @type {string|null}
+     */
+    this.from = null
+
+    /**
+     * This connection's quota as told by the server (QUOTA); null: no limit, or not told (also until
+     * the server tells, and the fields after maxMessageBytes from a server before 10.9.0).
+     * maxMessageBytes: largest message send() passes on. msgPerSec, bytesPerSec: what the server
+     * accepts a second, msgBurst: messages it accepts at once (over these it drops messages),
+     * bytesBurst: bytes it accepts at once (a server before bytesBurst: null, read bytesPerSec then).
+     * retainSize, retainTags, retainBytes: one retained value, and the retained tags and bytes of
+     * this connection.
+     * @type {{ maxMessageBytes: number | null, msgPerSec: number | null, msgBurst: number | null, bytesPerSec: number | null, retainSize: number | null, retainTags: number | null, retainBytes: number | null, bytesBurst: number | null }}
+     */
+    this.quota = Object.fromEntries(QUOTA_FIELDS.map(key => [key, null]));
     /**
      * Server settings.
      * @type {object}
@@ -357,6 +407,7 @@ export class IOCore extends EventEmitter {
     this.promiseMap.clear();
     this._manualSubscriptions.clear();
     this.cid = '';
+    this.caps = 0;
     if (this.boho) this.boho.isAuthorized = false;
     if (this.state !== STATE.STOP && this.stateChange('closed')) {
       this.emit('closed');
@@ -382,6 +433,7 @@ export class IOCore extends EventEmitter {
    */
   destroy() {
     this.stop();
+    this.unwatchResume();
     this.removeAllListeners();
 
     this.channels.clear();
@@ -550,6 +602,15 @@ export class IOCore extends EventEmitter {
    * @returns {this} 
    */
   login(id, key) {
+    // A connection that resumed (or is resuming) an anonymous CID has used its login challenge:
+    // logging in takes a new connection, which logs in with these values when it opens.
+    if (this._resuming || this._resumeOk) {
+      this._resume = null
+      this._resuming = this._resumeOk = false
+      this.auth(id, key)
+      if (this.useAuth && this.socket && !this._closed) this.redirect(this.url)
+      return this
+    }
     if( this.serverTimeNonce ){
       this.auth(id, key)
       this.useAuth = true
@@ -684,6 +745,7 @@ export class IOCore extends EventEmitter {
         // 'ready': a signal sent from a ready handler reaches the server after our own subscriptions.
         // stateChange() without a message emits 'change' only; false means a handler moved the state on.
         this._reconnectAttempts = 0;
+        this.resumed = this._resumeOk
         if (!this.stateChange('ready')) break;
         this.subscribe_channels()
         // From here listen() and link() subscribe a new tag at once; before (in a 'change' handler
@@ -699,8 +761,14 @@ export class IOCore extends EventEmitter {
 
       case IOMsg.QUOTA: {
         if (buffer.byteLength < 5) break;
-        const maxMessageBytes = (buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000;
-        this.quota = { maxMessageBytes: maxMessageBytes || null };
+        // u32 LE values in QUOTA_FIELDS order, 0: unlimited. A server before 10.9.0 sends the first only.
+        const quota = {};
+        QUOTA_FIELDS.forEach((key, i) => {
+          const at = 1 + i * 4;
+          if (buffer.byteLength < at + 4) { quota[key] = null; return; }
+          quota[key] = ((buffer[at] | buffer[at + 1] << 8 | buffer[at + 2] << 16) + buffer[at + 3] * 0x1000000) || null;
+        });
+        this.quota = quota;
         break;
       }
 
@@ -734,13 +802,23 @@ export class IOCore extends EventEmitter {
         this.clearHelloTimer();
         buffer.copy(this.serverTimeNonce);
         if (!this.stateChange('server_ready', 'server_ready')) break;
+        this._resuming = this._resumeOk = false
         if (this.useAuth) {
+          this._resume = null // a login has its own CID
           this.send(this.boho.auth_req(buffer))
           this.stateChange('auth_req','auth_req')
           // CID_REQ will be called, after auth_res.
+        } else if ((this._resume ?? this.loadResume()) && (this.wantCaps & CAPS.RESUME)) {
+          // Take the anonymous CID back: a login with the resume ID ('?' ‖ id ‖ 0) and key. The app
+          // sees no login state; AUTH_FAIL (e.g. the server restarted) just asks for a new CID.
+          this.boho.copy_id8(Uint8Array.from([0x3F, ...this._resume.id, 0]))
+          this.boho.set_key(this._resume.key)
+          this._resuming = true
+          this.send(this.boho.auth_req(buffer))
         } else {
           // CID_REQ here, if not using auth.
-          this.send(Buffer.from([IOMsg.CID_REQ]))
+          this.caps = 0
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer.from([IOMsg.CID_REQ]))
         }
         break;
 
@@ -759,9 +837,41 @@ export class IOCore extends EventEmitter {
         }
         break;
 
+      case IOMsg.SERVER_CAPS:
+        if (buffer.byteLength >= 5) {
+          this.caps = ((buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000) & this.wantCaps
+        }
+        break;
+
+      case IOMsg.CID_KEY:
+        if (buffer.byteLength === 29 && !this.useAuth) {
+          this._resume = { id: Uint8Array.from(buffer.subarray(1, 7)), key: decoder.decode(buffer.subarray(7)) }
+          this.watchResume()
+        }
+        break;
+
+      case IOMsg.RX_SKIPPED:
+        // A message of this size was not sent to us: larger than the receive limit we gave.
+        if (buffer.byteLength >= 5) {
+          this.emit('rx_skipped', (buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000)
+        }
+        break;
+
+      case IOMsg.SIGNAL_RES:
+        if (buffer.byteLength >= 6) this.signalResult(buffer[1] | buffer[2] << 8, buffer[3], buffer[4] | buffer[5] << 8)
+        break;
+
+      case IOMsg.SIGNAL_FROM:
       case IOMsg.SIGNAL_E2E:
       case IOMsg.SIGNAL:
         try {
+          let from = null
+          if (msgType === IOMsg.SIGNAL_FROM) {
+            // [type][fromLen][from] + the rest of a SIGNAL
+            const fromLen = buffer.readUint8(1)
+            from = decoder.decode(buffer.subarray(2, 2 + fromLen))
+            buffer = buffer.subarray(1 + fromLen)
+          }
           let tagLen = buffer.readUint8(1)
           let tagBuf = buffer.subarray(2, 2 + tagLen)
           let tag = decoder.decode(tagBuf)
@@ -777,8 +887,14 @@ export class IOCore extends EventEmitter {
           const args = decodeSignalArgs(payloadType, payloadBuffer)
           if (args) {
             if (tag.indexOf('@') === 0) {
-              this.emit('@', tag, ...args)
-              if (tag !== '@') this.emit(tag, tag, ...args)
+              // Handlers run synchronously here: io.from is the sender while they do.
+              this.from = from
+              try {
+                this.emit('@', tag, ...args)
+                if (tag !== '@') this.emit(tag, tag, ...args)
+              } finally {
+                this.from = null
+              }
             } else {
               // A channel whose name is one of the client's own events reaches 'message' only.
               if (!INTERNAL_EVENTS.has(tag)) this.emit(tag, tag, ...args)
@@ -797,18 +913,48 @@ export class IOCore extends EventEmitter {
         break;
 
       case Boho.BohoMsg.AUTH_FAIL:
+        if (this._resuming) {
+          // The CID could not be taken back: forget it and go on as a new anonymous connection.
+          this._resuming = false
+          this._resume = null
+          this.boho.clearAuth()
+          this.caps = 0
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer.from([IOMsg.CID_REQ]))
+          break;
+        }
         this.boho.isAuthorized = false;
         this.stateChange('auth_fail', 'auth_fail from server.')
         break;
 
       case Boho.BohoMsg.AUTH_RES:
+        if (this._resuming) {
+          this._resuming = false
+          if (this.boho.verify_auth_res(buffer)) {
+            this._resumeOk = true
+            this.syncEncMode(true)
+            this.caps = 0
+            this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer.from([IOMsg.CID_REQ]))
+          } else {
+            // Not the server that gave the key: start over on a new connection.
+            this._resume = null
+            this.boho.clearAuth()
+            this.close()
+          }
+          break;
+        }
         if (this.boho.verify_auth_res(buffer)) {
           if (!this.stateChange('auth_res', 'server sent auth_res')) break;
-          this.send(Buffer.from([IOMsg.CID_REQ]))
+          this.syncEncMode(true) // before CID_REQ, so CID_RES and retained messages come plain with encMode NO
+          this.caps = 0
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer.from([IOMsg.CID_REQ]))
         } else {
           this.boho.isAuthorized = false;
           this.stateChange('auth_fail', 'verify_auth_res() invalid server_hmac')
         }
+        break;
+
+      // Sent after SERVER_TIME_NONCE, which is this client's hello: nothing more to do.
+      case IOMsg.SERVER_READY:
         break;
 
       default:
@@ -927,17 +1073,41 @@ export class IOCore extends EventEmitter {
   /**
    * Sends data over the WebSocket.
    * @param {Buffer} data - The data buffer to send.
+   * @returns {boolean} true when the data was handed to the open socket; false when it was dropped
+   *   (the socket is not open, or the data is over the quota's maxMessageBytes).
    */
   send(data) {
     const maxMessageBytes = this.quota.maxMessageBytes;
     if (maxMessageBytes !== null && data.byteLength > maxMessageBytes) {
       this.emit('over_size')
       console.log(`## quota: ${data.byteLength} bytes is over this connection's maxMessageBytes ${maxMessageBytes}`)
-      return
+      return false
     }
     // console.log(`C->[${IOMsg[ data[0]]}]`)
     if (data[0] !== IOMsg.PING && data[0] !== IOMsg.PONG) this._sentSinceAck = true;
-    this.socket_send(data);
+    return this.socket_send(data) === true;
+  }
+
+  /**
+   * Encryption mode of what this client sends (ENC_MODE). While logged in without TLS, setting NO also
+   * tells the server (IOMsg.ENC_MODE, sent encrypted) to send plain to this connection; AUTO or YES
+   * turns that back. A server with security.requireEncryption keeps encrypting (and closes a client
+   * that then sends plain signals); an older server ignores the message and keeps encrypting.
+   * @type {number}
+   */
+  get encMode() { return this._encMode }
+  set encMode(mode) {
+    this._encMode = mode
+    this.syncEncMode()
+  }
+
+  /** Tells the server how to send to this connection when that differs from what it was told last. */
+  syncEncMode(afterLogin = false) {
+    if (afterLogin) this._serverPlain = false // a new login: the server starts at AUTO
+    const plain = this._encMode === ENC_MODE.NO
+    if (!this.boho?.isAuthorized || this.TLS || plain === Boolean(this._serverPlain)) return
+    this.send_enc_mode(Buffer.from([IOMsg.ENC_MODE, plain ? ENC_MODE.NO : ENC_MODE.AUTO]), true)
+    this._serverPlain = plain
   }
 
   /**
@@ -960,9 +1130,10 @@ export class IOCore extends EventEmitter {
    * Like an unconnected socket, a destroyed instance silently drops the data.
    * @param {Buffer} data - The data buffer to send.
    * @param {boolean} [useEncryption] - Optional. Force encryption or not. If undefined, uses default policy.
+   * @returns {boolean} true when the data was handed to the open socket (see send()).
    */
   send_enc_mode(data, useEncryption) {
-    if (!this.boho) return; // destroyed
+    if (!this.boho) return false; // destroyed
     // Queued (un)subscriptions go first, so messages keep the order they were made in.
     if (this._subscriptionQueue.groups.length && !this._subscriptionQueue.flushing) flushSubscriptions(this)
 
@@ -976,20 +1147,32 @@ export class IOCore extends EventEmitter {
       // encrypt signal_header area only. payload is encrypted with e2e key already.
       let tagLen = data[1]
       let encHeader = this.boho.encrypt_session(data.subarray(0, 3 + tagLen), Boho.BohoMsg.ENC_E2E)
-      this.send(Buffer.concat([encHeader, data.subarray(3 + tagLen)]))
+      return this.send(Buffer.concat([encHeader, data.subarray(3 + tagLen)]))
       // console.log('<< send_enc_mode [ ENC_E2E ]')
 
     } else if (useEncryption) {
       // console.log('<< send_enc_mode [ ENC ]')
       let encPack = this.boho.encrypt_session(data)
-      this.send(encPack)
+      return this.send(encPack)
     } else {
       // console.log('<< send_enc_mode  [ PLAIN ]' )
-      this.send(data)
+      return this.send(data)
     }
 
   }
 
+
+  /**
+   * The next message ID of call() and deliver() (u16, shared): one no pending request is using, so an
+   * answer or a timeout never settles another request. -1 when all 65536 are waiting.
+   * @returns {number}
+   */
+  nextMid() {
+    if (this.promiseMap.size > 0xffff) return -1
+    do this.mid = (this.mid + 1) & 0xffff
+    while (this.promiseMap.has(this.mid))
+    return this.mid
+  }
 
   /**
    * Sets a message promise for a given message ID.
@@ -1000,7 +1183,10 @@ export class IOCore extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timeoutId = setTimeout(e => {
         if (this.promiseMap.has(mid)) {
-          reject('timeout');
+          // An Error (message 'timeout', code 'TIMEOUT'); before 10.15.0 the string 'timeout'.
+          const error = new Error('timeout');
+          error.code = 'TIMEOUT';
+          reject(error);
           this.promiseMap.delete(mid)
         }
       }, this.promiseTimeOut);
@@ -1042,22 +1228,153 @@ export class IOCore extends EventEmitter {
    * Sends a signal with a tag and arguments.
    * @param {string} tag - The signal tag.
    * @param {...any} args - Arguments for the signal.
+   * @returns {boolean} See signal().
    */
   publish(tag, ...args) {
-    this.signal(tag, ...args)
+    return this.signal(tag, ...args)
   }
 
   /**
    * Sends a signal with a tag and arguments.
    * @param {string} tag - The signal tag.
    * @param {...any} args - Arguments for the signal.
+   * @returns {boolean} true when the signal was handed to the open connection; false when it was
+   *   dropped here (not connected, destroyed, or over the quota's maxMessageBytes). Nothing is
+   *   queued for later. true does not mean that anyone received it.
    * @throws {TypeError} If tag is not a string.
    */
   signal(tag, ...args) {
     if (typeof tag !== 'string') throw TypeError('tag should be string.')
     if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag)
     let signalPack = getSignalPack(tag, ...args)
-    this.send_enc_mode(signalPack)
+    return this.send_enc_mode(signalPack)
+  }
+
+  /**
+   * True when the server agreed to a capability on this connection.
+   * @param {'SIGNAL_RESULT'|'SENDER'|'RX_SKIP_NOTICE'|'RESUME'} name
+   * @returns {boolean}
+   */
+  can(name) {
+    return Boolean(CAPS[name] && (this.caps & CAPS[name]))
+  }
+
+  // --- resume 'session': the key of an anonymous CID over a page reload (browsers) ---
+
+  /** sessionStorage key of this connection's resume key. */
+  resumeStorageKey() {
+    return 'iosignal.resume:' + (this.url ?? '') + (this.resumeName ? '|' + this.resumeName : '')
+  }
+
+  // Takes the stored key (and removes it: a tab duplicated later must not find it). Once per object.
+  loadResume() {
+    if (this._resumeLoaded || this.resume !== 'session') return null
+    this._resumeLoaded = true
+    try {
+      const storage = globalThis.sessionStorage
+      const name = this.resumeStorageKey()
+      const text = storage?.getItem(name)
+      if (!text) return null
+      storage.removeItem(name)
+      const { id, key } = JSON.parse(text)
+      if (!Array.isArray(id) || id.length !== 6 || !id.every(b => Number.isInteger(b) && b >= 0 && b <= 255)) return null
+      if (typeof key !== 'string' || key.length !== 22) return null
+      this._resume = { id: Uint8Array.from(id), key }
+      this.watchResume()
+    } catch (error) {
+      // No storage, or it is blocked: memory only.
+    }
+    return this._resume
+  }
+
+  /**
+   * With resume 'session': writes the key of this anonymous CID to sessionStorage now. The client does
+   * this by itself when the page goes away (pagehide); a page that destroys its connections earlier
+   * (in a beforeunload handler) calls it first, since destroy() stops the client's own watching.
+   * Do not call it while the page stays: a tab duplicated then would take the same CID.
+   * @returns {boolean} whether a key was written
+   */
+  saveResume() {
+    try {
+      if (this.resume !== 'session' || !this._resume || this.useAuth) return false
+      const storage = globalThis.sessionStorage
+      if (!storage) return false
+      storage.setItem(this.resumeStorageKey(), JSON.stringify({ id: [...this._resume.id], key: this._resume.key }))
+      return true
+    } catch (error) {
+      return false // storage full or blocked
+    }
+  }
+
+  // Writes the key when the page goes away (reload, navigation), removes it when the page comes back
+  // from the back/forward cache: it is in storage only while no page is using it.
+  watchResume() {
+    if (this._resumeWatch || this.resume !== 'session') return
+    const target = globalThis
+    if (typeof target.addEventListener !== 'function' || !target.sessionStorage) return
+    const hide = () => { this.saveResume() }
+    const show = () => {
+      try { target.sessionStorage.removeItem(this.resumeStorageKey()) } catch (error) { /* blocked */ }
+    }
+    target.addEventListener('pagehide', hide)
+    target.addEventListener('pageshow', show)
+    this._resumeWatch = { target, hide, show }
+  }
+
+  unwatchResume() {
+    const watch = this._resumeWatch
+    if (!watch) return
+    this._resumeWatch = null
+    watch.target.removeEventListener?.('pagehide', watch.hide)
+    watch.target.removeEventListener?.('pageshow', watch.show)
+  }
+
+  /**
+   * signal() with the server's answer: resolves with the number of connections the message was
+   * handed to (1 for a direct 'cid@topic' message, the subscribers reached for a channel). That the
+   * broker handed it over does not mean a device acted on it.
+   * Rejects with an Error whose code is NO_TARGET (no such CID online), NO_SUBSCRIBER, TOO_BIG,
+   * RATE_LIMITED, DENIED, BAD_TAG, TIMEOUT, CONNECTION_CLOSED (not connected, or closed before the
+   * answer), BUSY (65536 requests are already waiting; not sent) or UNSUPPORTED (the server has no
+   * SIGNAL_RESULT capability: see can()).
+   * @param {string} tag - The signal tag.
+   * @param {...any} args - Arguments for the signal.
+   * @returns {Promise<number>}
+   * @throws {TypeError} If tag is not a string.
+   */
+  deliver(tag, ...args) {
+    if (typeof tag !== 'string') throw TypeError('tag should be string.')
+    if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag)
+    const signalPack = getSignalPack(tag, ...args)
+    const fail = (code, message) => { const error = new Error(message); error.code = code; return Promise.reject(error) }
+    if (this.state !== STATE.READY) return fail('CONNECTION_CLOSED', 'Not connected')
+    if (!this.can('SIGNAL_RESULT')) return fail('UNSUPPORTED', 'The server does not answer SIGNAL_REQ')
+    const mid = this.nextMid()
+    if (mid < 0) return fail('BUSY', 'Too many requests are waiting for an answer')
+    // [SIGNAL_REQ][mid u16 LE] + the SIGNAL without its type byte
+    const request = Buffer.concat([Buffer.from([IOMsg.SIGNAL_REQ, mid & 0xff, mid >>> 8]), signalPack.subarray(1)])
+    const promise = this.setMsgPromise(mid)
+    if (!this.send_enc_mode(request)) {
+      const pending = this.promiseMap.get(mid)
+      if (pending) { clearTimeout(pending[2]); this.promiseMap.delete(mid) }
+      promise.catch(() => {})
+      return fail('TOO_BIG', "Not sent: over this connection's maxMessageBytes")
+    }
+    return promise
+  }
+
+  // SIGNAL_RES: settles the deliver() promise of that message ID.
+  signalResult(mid, code, count) {
+    const pending = this.promiseMap.get(mid)
+    if (!pending) return
+    const [resolve, reject, timeoutId] = pending
+    clearTimeout(timeoutId)
+    this.promiseMap.delete(mid)
+    if (code === SIGNAL_CODE.OK) return resolve(count)
+    const name = SIGNAL_CODE[code] ?? 'ERROR'
+    const error = new Error(name)
+    error.code = name
+    reject(error)
   }
 
   /**
@@ -1075,13 +1392,14 @@ export class IOCore extends EventEmitter {
    * @param {string} tag - The signal tag.
    * @param {Buffer} data - The data to encrypt and send.
    * @param {string} key - The encryption key.
+   * @returns {boolean} See signal(); false too when not logged in.
    * @throws {TypeError} If tag is not a string.
    */
   signal_e2e(tag, data, key) {
 
     const tagEncoded = encodeTag(tag)
     if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag)
-    if( !this.boho?.isAuthorized ) return;
+    if( !this.boho?.isAuthorized ) return false;
     let dataPack = MBP.B8(data)
 
     //encrypt payload area with key
@@ -1096,7 +1414,7 @@ export class IOCore extends EventEmitter {
       MBP.MB('#payload', sercretPack)
     )
 
-    this.send_enc_mode(signalPack)
+    return this.send_enc_mode(signalPack)
   }
 
 
@@ -1116,12 +1434,17 @@ export class IOCore extends EventEmitter {
       error.code = 'CONNECTION_CLOSED';
       return Promise.reject(error);
     }
-    this.mid = (this.mid + 1) & 0xffff;
+    const mid = this.nextMid()
+    if (mid < 0) {
+      const error = new Error('Too many requests are waiting for an answer');
+      error.code = 'BUSY';
+      return Promise.reject(error);
+    }
     let sigPack;
     if (args.length > 0) {
       sigPack = MBP.pack(
         MBP.MB('#MsgType', '8', IOMsg.CALL),
-        MBP.MB('mid', '16', this.mid),
+        MBP.MB('mid', '16', mid),
         MBP.MB('target', target),
         MBP.MB('topic', topic),
         MBP.MBA(...args)
@@ -1129,13 +1452,13 @@ export class IOCore extends EventEmitter {
     } else {
       sigPack = MBP.pack(
         MBP.MB('#MsgType', '8', IOMsg.CALL),
-        MBP.MB('mid', '16', this.mid),
+        MBP.MB('mid', '16', mid),
         MBP.MB('target', target),
         MBP.MB('topic', topic)
       )
     }
     this.send_enc_mode(sigPack)
-    return this.setMsgPromise(this.mid)
+    return this.setMsgPromise(mid)
   }
 
 
@@ -1268,6 +1591,49 @@ export class IOCore extends EventEmitter {
   }
 
 
+
+  /**
+   * Who is on a channel: follows '<channel>$who' (a server with the option presence: { enabled: true }, 10.16.0 or later; else nothing comes) and
+   * keeps the set of CIDs subscribed to the channel. It does not subscribe to the channel itself.
+   * The handler is called on every change with { members, joined, left, count, complete }: joined and
+   * left are arrays of CIDs of this change (both empty for a list; a long list comes in several calls).
+   * complete is false until a list came and when the server only tells the number (count; more than its maxList).
+   * A reconnect brings the list again. Call it in setup code or after ready, like link().
+   * @param {string} channel - A channel ('room') or a home channel ('#room').
+   * @param {Function} [handler]
+   * @returns {{ members: Set<string>, count: number, complete: boolean, stop: Function }}
+   */
+  presence(channel, handler) {
+    if (typeof channel !== 'string' || !channel || channel.includes('@')) throw TypeError('presence: a channel name')
+    if (handler !== undefined && typeof handler !== 'function') throw TypeError('handler is not a function.')
+    const tag = channel + '$who'
+    const scope = 'presence:' + channel + ':' + (this._presenceSeq = (this._presenceSeq ?? 0) + 1)
+    const state = { members: new Set(), count: 0, complete: false, stop: () => this.unlinkAll(scope) }
+    const cids = text => text.length > 1 ? text.slice(1).split(',') : []
+    this.link(scope, tag, (t, text) => {
+      if (typeof text !== 'string' || !text) return
+      let joined = [], left = []
+      switch (text[0]) {
+        case '=': state.members = new Set(cids(text)); state.complete = true; break
+        case '&': for (const cid of cids(text)) state.members.add(cid); break
+        case '+': joined = cids(text).filter(cid => !state.members.has(cid)); for (const cid of joined) state.members.add(cid); break
+        case '-': left = cids(text).filter(cid => state.members.delete(cid)); break
+        case '*': {
+          const n = Number(text.slice(1))
+          if (!Number.isSafeInteger(n) || n < 0) return
+          state.members = new Set(); state.count = n; state.complete = false
+          handler?.({ members: state.members, joined, left, count: n, complete: false })
+          return
+        }
+        default: return
+      }
+      if (state.complete) state.count = state.members.size
+      else if (text[0] === '+') state.count += joined.length ? 1 : 0
+      else if (text[0] === '-') state.count = Math.max(0, state.count - 1)
+      handler?.({ members: state.members, joined, left, count: state.count, complete: state.complete })
+    })
+    return state
+  }
 
   /**
    * Associates handlers with a local component for scoped teardown.

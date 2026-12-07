@@ -90,6 +90,11 @@ export namespace PAYLOAD_TYPE {
     let MJSON: number;
     let MBA: number;
 }
+/**
+ * Order of the u32 values in a QUOTA message (after the type byte). Only ever append: a client reads
+ * the fields it knows and an older client the first one.
+ */
+export const QUOTA_FIELDS: readonly string[];
 export type IOMsg = {
     SERVER_READY: number;
     CID_REQ: number;
@@ -109,6 +114,10 @@ export type IOMsg = {
     SUBSCRIBE_REQ: number;
     UNSUBSCRIBE: number;
     SERVER_SIGNAL: number;
+    SERVER_CAPS: number;
+    RX_SKIPPED: number;
+    SIGNAL_FROM: number;
+    SIGNAL_RES: number;
     IAM: number;
     IAM_RES: number;
     SET: number;
@@ -134,6 +143,10 @@ export namespace IOMsg {
     export { AUTH_CLEAR_1 as AUTH_CLEAR };
     export let SERVER_REDIRECT: number;
     export let QUOTA: number;
+    export let ENC_MODE: number;
+    export let SERVER_CAPS: number;
+    export let RX_SKIPPED: number;
+    export let CID_KEY: number;
     export let LOOP: number;
     export let ECHO: number;
     export let PING: number;
@@ -146,6 +159,8 @@ export namespace IOMsg {
     export let SUBSCRIBE_REQ: number;
     export let UNSUBSCRIBE: number;
     export let SERVER_SIGNAL: number;
+    export let SIGNAL_FROM: number;
+    export let SIGNAL_RES: number;
     export let IAM: number;
     export let IAM_RES: number;
     export let SET: number;
@@ -158,11 +173,46 @@ export namespace IOMsg {
     export let OVER_SIZE: number;
     export let OVER_FLOW: number;
 }
+/**
+ * Capability bits of CID_REQ and SERVER_CAPS. Only ever append.
+ * SIGNAL_RESULT: the client sends SIGNAL_REQ and reads SIGNAL_RES (io.deliver()).
+ * SENDER: the client reads SIGNAL_FROM (io.from).
+ * RX_SKIP_NOTICE: the client reads RX_SKIPPED ('rx_skipped').
+ * RESUME: the client reads CID_KEY and resumes its anonymous CID when it connects again (io.resumed).
+ */
+export const CAPS: Readonly<{
+    SIGNAL_RESULT: 1;
+    SENDER: 2;
+    RX_SKIP_NOTICE: 4;
+    RESUME: 8;
+}>;
+export namespace SIGNAL_CODE {
+    let OK: number;
+    let NO_TARGET: number;
+    let NO_SUBSCRIBER: number;
+    let TOO_BIG: number;
+    let RATE_LIMITED: number;
+    let DENIED: number;
+    let BAD_TAG: number;
+}
 export type STATUS = {
     OK: number;
+    NOT_FOUND: number;
+    DENIED: number;
+    BAD_REQUEST: number;
+    RATE_LIMITED: number;
+    UNAVAILABLE: number;
     ERROR: number;
 };
 export namespace STATUS {
-    let OK: number;
-    let ERROR: number;
+    let OK_1: number;
+    export { OK_1 as OK };
+    export let NOT_FOUND: number;
+    let DENIED_1: number;
+    export { DENIED_1 as DENIED };
+    export let BAD_REQUEST: number;
+    let RATE_LIMITED_1: number;
+    export { RATE_LIMITED_1 as RATE_LIMITED };
+    export let UNAVAILABLE: number;
+    export let ERROR: number;
 }

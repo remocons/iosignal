@@ -124,6 +124,12 @@ for (let c in PAYLOAD_TYPE) { PAYLOAD_TYPE[PAYLOAD_TYPE[c]] = c }
 
 
 /**
+ * Order of the u32 values in a QUOTA message (after the type byte). Only ever append: a client reads
+ * the fields it knows and an older client the first one.
+ */
+export const QUOTA_FIELDS = Object.freeze(['maxMessageBytes', 'msgPerSec', 'msgBurst', 'bytesPerSec', 'retainSize', 'retainTags', 'retainBytes', 'bytesBurst'])
+
+/**
  * @typedef {object} IOMsg
  * @property {number} SERVER_READY
  * @property {number} CID_REQ
@@ -143,6 +149,10 @@ for (let c in PAYLOAD_TYPE) { PAYLOAD_TYPE[PAYLOAD_TYPE[c]] = c }
  * @property {number} SUBSCRIBE_REQ
  * @property {number} UNSUBSCRIBE
  * @property {number} SERVER_SIGNAL
+ * @property {number} SERVER_CAPS
+ * @property {number} RX_SKIPPED
+ * @property {number} SIGNAL_FROM
+ * @property {number} SIGNAL_RES
  * @property {number} IAM
  * @property {number} IAM_RES
  * @property {number} SET
@@ -181,7 +191,23 @@ export let IOMsg = {
   // 0xC3: QUOTA_LEVEL before 9.0. Not reused: older clients would read QUOTA as a quota level.
   AUTH_CLEAR: 0xC4,
   SERVER_REDIRECT: 0xC5,
-  QUOTA: 0xC6, // u32 LE maxMessageBytes of the connection (0: unlimited)
+  QUOTA: 0xC6, // u32 LE values of the connection's quota, 0: unlimited. QUOTA_FIELDS gives their order: maxMessageBytes,
+  // then (10.9.0) the rates and retain limits, then bytesBurst. A reader takes as many as came; older ones read the first only.
+  // Client -> server, one byte ENC_MODE (NO or AUTO): how the server sends to this connection. Taken only
+  // encrypted from a logged-in client, so a plain packet cannot turn encryption off; ignored with
+  // security.requireEncryption. A client with encMode NO sends it after login (2026-12-03).
+  ENC_MODE: 0xC7,
+  // Capabilities (10.15.0). A client asks in CID_REQ: [CID_REQ][rxLimit u32 LE][caps u32 LE]. The server
+  // answers [SERVER_CAPS][caps u32 LE] (what both sides have, see CAPS) before CID_RES, and only to a
+  // CID_REQ of 9 bytes or more: an older client never sees it, and an older server never sends it.
+  SERVER_CAPS: 0xC8,
+  // Server -> client with CAPS.RX_SKIP_NOTICE: [RX_SKIPPED][size u32 LE], a message of that size was not
+  // sent because it is larger than the receive limit the client gave in CID_REQ. At most one in 10 s.
+  RX_SKIPPED: 0xC9,
+  // Server → client, after CID_RES: [0xCA][id 6 bytes][key 22 bytes] the resume ID and key of this
+  // anonymous CID (CAPS.RESUME). Logging in with ID '?' ‖ id ‖ 0 and the key on a later connection
+  // from the same address gives the same CID back.
+  CID_KEY: 0xCA,
   // ..
   LOOP: 0xCB,
   ECHO: 0xCC,
@@ -199,6 +225,12 @@ export let IOMsg = {
   SUBSCRIBE_REQ: 0xD4,
   UNSUBSCRIBE: 0xD5,
   SERVER_SIGNAL: 0xD6,
+  // Server -> client with CAPS.SENDER, a direct message ('cid@topic') with its sender's CID:
+  // [SIGNAL_FROM][fromLen u8][from][tagLen u8][tag][payloadType u8][payload]. Others get SIGNAL.
+  SIGNAL_FROM: 0xD7,
+  // The answer to SIGNAL_REQ ([SIGNAL_REQ][mid u16 LE] + a SIGNAL without its type byte), with
+  // CAPS.SIGNAL_RESULT: [SIGNAL_RES][mid u16 LE][code u8][count u16 LE], see SIGNAL_CODE.
+  SIGNAL_RES: 0xD8,
 
   // ..
   IAM: 0xD9,
@@ -229,8 +261,43 @@ for (let c in IOMsg) { IOMsg[IOMsg[c]] = c }
 
 
 /**
+ * Capability bits of CID_REQ and SERVER_CAPS. Only ever append.
+ * SIGNAL_RESULT: the client sends SIGNAL_REQ and reads SIGNAL_RES (io.deliver()).
+ * SENDER: the client reads SIGNAL_FROM (io.from).
+ * RX_SKIP_NOTICE: the client reads RX_SKIPPED ('rx_skipped').
+ * RESUME: the client reads CID_KEY and resumes its anonymous CID when it connects again (io.resumed).
+ */
+export const CAPS = Object.freeze({
+  SIGNAL_RESULT: 1,
+  SENDER: 2,
+  RX_SKIP_NOTICE: 4,
+  RESUME: 8
+})
+
+/**
+ * The code of SIGNAL_RES: what the server did with a SIGNAL_REQ. OK means handed to that many
+ * connections, not that a device acted on it. A CID blocked by its delivery policy answers NO_TARGET,
+ * the same as one that is not connected.
+ */
+export const SIGNAL_CODE = {
+  OK: 0,
+  NO_TARGET: 1,      // no such CID online
+  NO_SUBSCRIBER: 2,  // nobody subscribes to the channel
+  TOO_BIG: 3,        // over the receiver's limit or the sender's maxMessageBytes
+  RATE_LIMITED: 4,   // dropped by a quota
+  DENIED: 5,         // a reserved tag, a host's tag or refusal, members only
+  BAD_TAG: 6         // the tag is too long or the request is malformed
+}
+for (let c in SIGNAL_CODE) { SIGNAL_CODE[SIGNAL_CODE[c]] = c }
+
+/**
  * @typedef {object} STATUS
  * @property {number} OK
+ * @property {number} NOT_FOUND
+ * @property {number} DENIED
+ * @property {number} BAD_REQUEST
+ * @property {number} RATE_LIMITED
+ * @property {number} UNAVAILABLE
  * @property {number} ERROR
  */
 // service response status code
@@ -238,5 +305,10 @@ export const STATUS = {
   OK: 0,
   //0~127: success
   //128~255: fail
-  ERROR: 255
+  NOT_FOUND: 128,     // no such service (target) or topic
+  DENIED: 129,        // not allowed for this connection
+  BAD_REQUEST: 130,   // wrong arguments
+  RATE_LIMITED: 131,  // over a limit; try later
+  UNAVAILABLE: 132,   // a temporary failure
+  ERROR: 255          // any other failure
 }

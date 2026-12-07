@@ -22,7 +22,8 @@ const transportOf = remote => remote.socketType === 'websocket' ? 'websocket' : 
 const FAIL_KINDS = [
   ['NO ID', 'no_id'], ['NO KEY', 'no_key'], ['BOHO 2.x KEY', 'boho2_key'], ['hmac', 'wrong_key'],
   ['unknown auth.role', 'unknown_role'], ['unknown quota', 'unknown_quota'],
-  ['too many connections', 'too_many_connections'], ['duplicate login', 'duplicate'], ['unpack', 'bad_packet']
+  ['too many connections', 'too_many_connections'], ['duplicate login', 'duplicate'], ['unpack', 'bad_packet'],
+  ['DISABLED', 'disabled'], ['OLD KEY', 'old_key']
 ]
 export function authFailKind(reason) {
   const text = String(reason ?? '')
@@ -176,7 +177,8 @@ export class BohoAuth {
    *   onAuthEvent: called with { type, did, cid, uid, ip, oldIp, socketType, oldSocketType, reason, at }
    *   for 'replaced' (keepNew evicted the old connection) and 'duplicate_rejected' (keepOld), and
    *   { type: 'auth_fail', did, cid, uid, ip, socketType, reason: kind, at } for a failed login of an
-   *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key'). An unknown ID
+   *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key', or 'disabled' for
+   *   the right key of an ID the key provider marks authInfo.disabled, 'old_key' for authInfo.oldKey). An unknown ID
    *   has no event: it is only counted in the summary.
    *   socketType/oldSocketType are 'websocket' or 'congsocket'.
    *   Errors and rejected promises are logged and never affect authentication.
@@ -484,6 +486,17 @@ export class BohoAuth {
       if (STORED_KEY.test(key)) peer.boho.copy_key(Buffer.from(key, 'base64'))
       else peer.boho.set_key(key) // a provider that keeps the plain key
       let auth_res = peer.boho.verify_auth_req(auth_req)
+      // The key this ID had before its key was changed (authInfo.oldKey, the stored form; optional): refused
+      // as 'old_key' and, like 'disabled', not counted as a wrong login. A board that was not given the new
+      // key yet goes on trying, and must not get everyone at its address blocked.
+      if (!auth_res && typeof authInfo.oldKey === 'string' && STORED_KEY.test(authInfo.oldKey)) {
+        peer.boho.copy_key(Buffer.from(authInfo.oldKey, 'base64'))
+        if (peer.boho.verify_auth_req(auth_req)) {
+          peer._challengeUsed = true;
+          this.send_auth_fail(peer, 'OLD KEY:' + id, false, { id, authInfo });
+          return
+        }
+      }
       if (!auth_res) {
         this.send_auth_fail(peer, 'hmac dismatched', true, { id, authInfo });
         return
@@ -492,6 +505,14 @@ export class BohoAuth {
       // A valid proof consumes this challenge even if account policy rejects it.
       // Reauthentication requires a new connection, never a replay-state reset.
       peer._challengeUsed = true;
+
+      // An ID its key provider has disabled (authInfo.disabled, e.g. a device its owner deleted): the
+      // right key is refused as 'disabled'. Not counted as a wrong login, since the key was right; with an
+      // owner (authInfo.uid) it is an 'auth_fail' event, so the owner can be told who still tries.
+      if (authInfo.disabled) {
+        this.send_auth_fail(peer, 'DISABLED:' + id, false, { id, authInfo });
+        return
+      }
 
       //4. role and quota. Checked before a duplicate login replaces the old connection.
       const role = resolveRole(authInfo.role);
@@ -558,7 +579,7 @@ export class BohoAuth {
         } else {
           // accept new connection. stop the old connection by sending auth_clear signal.
           old.send(authClearSignal)
-          old.close()
+          peer.manager.replaceRemote(old)
         }
         this.emitAuthEvent({
           type: keepOld ? 'duplicate_rejected' : 'replaced',
@@ -580,13 +601,13 @@ export class BohoAuth {
           manager.deliver(manager.CID_PREFIX + tag, getSignalPack(tag, 'close'), null)
         }
         // What it retained carries the old CID in its tag: dropped, the device publishes again when ready.
-        for (const message of peer.retain_signal.values()) manager.retainBytes -= message.byteLength
-        peer.retain_signal.clear()
-        peer.retainBytes = 0
+        manager.clearCidRetains(peer)
         manager.cid2remote.delete(peer.cid)
+        manager.anonymousCids?.drop(peer.cid) // a resume reservation of the anonymous CID ends here
       }
 
       //7. setting info.
+      const oldCid = peer.cid
       peer.did = id
       peer.cid = authInfo.cid
       if (authInfo.uid) peer.uid = authInfo.uid
@@ -605,6 +626,8 @@ export class BohoAuth {
       //10. send ack.
       peer.send(auth_res)
       peer.setState(STATE.AUTH_RES)
+      // After AUTH_RES: the connection may watch the channel itself, and is sent encrypted messages from here.
+      if (oldCid && oldCid !== peer.cid) peer.manager.presenceRename(peer, oldCid)
       this.#fileLog({ event: 'ok', ...this.#peerOf(peer), id: cleanId(id), cid: peer.cid, role, ...(uid && { uid }) })
       return authInfo
     } catch (error) {

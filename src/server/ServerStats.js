@@ -38,7 +38,7 @@ export class ServerStats {
     const transports = { websocket: { total: 0, authenticated: 0 }, tcp: { total: 0, authenticated: 0 } };
     for (const peer of this.server.manager.remotes) {
       const transport = transports[peer.socketType === 'websocket' ? 'websocket' : 'tcp']; transport.total++;
-      if (peer.boho.isAuthorized) { authenticated++; transport.authenticated++; }
+      if (peer.boho.isAuthorized && !peer.resumed) { authenticated++; transport.authenticated++; }
       if (peer.socketType === 'websocket') websocket++;
       const queued = peer.socket.bufferedAmount ?? peer.socket.writableLength ?? 0;
       queuedBytes += queued; maxQueuedBytes = Math.max(maxQueuedBytes, queued);

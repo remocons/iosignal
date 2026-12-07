@@ -118,11 +118,15 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @type {boolean}
      */
     TLS: boolean;
+    set encMode(mode: number);
     /**
-     * Encryption mode.
+     * Encryption mode of what this client sends (ENC_MODE). While logged in without TLS, setting NO also
+     * tells the server (IOMsg.ENC_MODE, sent encrypted) to send plain to this connection; AUTO or YES
+     * turns that back. A server with security.requireEncryption keeps encrypting (and closes a client
+     * that then sends plain signals); an older server ignores the message and keeps encrypting.
      * @type {number}
      */
-    encMode: number;
+    get encMode(): number;
     /**
      * Indicates if authentication is used.
      * @type {boolean}
@@ -154,12 +158,78 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      */
     mid: number;
     /**
-     * This connection's quota as told by the server (QUOTA). maxMessageBytes: largest message
-     * send() passes on; null: no limit (also until the server tells).
-     * @type {{ maxMessageBytes: number | null }}
+     * Capabilities this client asks the server for when it connects (CAPS bits). Set before the
+     * connection opens to ask for fewer; 0 sends the plain one-byte CID_REQ of older clients.
+     * @type {number}
+     */
+    wantCaps: number;
+    /**
+     * True when this connection took back the anonymous CID of the one before it (CAPS.RESUME): io.cid
+     * is unchanged and those who subscribed to its tags still receive them. Set before 'ready'.
+     * @type {boolean}
+     */
+    resumed: boolean;
+    /**
+     * Where the resume key of an anonymous CID is kept. 'memory' (default): this object, so the CID
+     * survives a reconnect. 'session' (browsers): also over a reload of the page, through
+     * sessionStorage. The key is written there only while the page is hidden away (pagehide) and taken
+     * out when a page loads, so a duplicated tab never gets a copy and two tabs never fight for one
+     * CID. Set before the connection opens. Without sessionStorage it is the same as 'memory'.
+     * @type {'memory'|'session'}
+     */
+    resume: "memory" | "session";
+    /**
+     * With resume 'session': tells the connections of one page to the same URL apart (each keeps its own
+     * key). Give each a fixed name, e.g. 'light1'; the default '' is for a page's only connection.
+     * @type {string}
+     */
+    resumeName: string;
+    _resume: {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | null;
+    _resumeLoaded: boolean;
+    _resumeWatch: {
+        target: typeof globalThis;
+        hide: () => void;
+        show: () => void;
+    } | null;
+    _resuming: boolean;
+    _resumeOk: boolean;
+    /**
+     * Capabilities agreed with the server on this connection (CAPS bits); 0 with an older server and
+     * while not connected. See can().
+     * @type {number}
+     */
+    caps: number;
+    /**
+     * The CID that sent the direct message ('@topic') now being handled, when the server tells it
+     * (CAPS.SENDER); null otherwise and outside a handler. Read it inside the handler, before any await.
+     * @type {string|null}
+     */
+    from: string | null;
+    /**
+     * This connection's quota as told by the server (QUOTA); null: no limit, or not told (also until
+     * the server tells, and the fields after maxMessageBytes from a server before 10.9.0).
+     * maxMessageBytes: largest message send() passes on. msgPerSec, bytesPerSec: what the server
+     * accepts a second, msgBurst: messages it accepts at once (over these it drops messages),
+     * bytesBurst: bytes it accepts at once (a server before bytesBurst: null, read bytesPerSec then).
+     * retainSize, retainTags, retainBytes: one retained value, and the retained tags and bytes of
+     * this connection.
+     * @type {{ maxMessageBytes: number | null, msgPerSec: number | null, msgBurst: number | null, bytesPerSec: number | null, retainSize: number | null, retainTags: number | null, retainBytes: number | null, bytesBurst: number | null }}
      */
     quota: {
         maxMessageBytes: number | null;
+        msgPerSec: number | null;
+        msgBurst: number | null;
+        bytesPerSec: number | null;
+        retainSize: number | null;
+        retainTags: number | null;
+        retainBytes: number | null;
+        bytesBurst: number | null;
     };
     /**
      * Server settings.
@@ -314,8 +384,14 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
     /**
      * Sends data over the WebSocket.
      * @param {Buffer} data - The data buffer to send.
+     * @returns {boolean} true when the data was handed to the open socket; false when it was dropped
+     *   (the socket is not open, or the data is over the quota's maxMessageBytes).
      */
-    send(data: Buffer$1): void;
+    send(data: Buffer$1): boolean;
+    _encMode: number | undefined;
+    /** Tells the server how to send to this connection when that differs from what it was told last. */
+    syncEncMode(afterLogin?: boolean): void;
+    _serverPlain: boolean | undefined;
     /**
      * Determines if encryption should be used based on current mode and TLS status.
      * @returns {boolean}
@@ -326,8 +402,15 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * Like an unconnected socket, a destroyed instance silently drops the data.
      * @param {Buffer} data - The data buffer to send.
      * @param {boolean} [useEncryption] - Optional. Force encryption or not. If undefined, uses default policy.
+     * @returns {boolean} true when the data was handed to the open socket (see send()).
      */
-    send_enc_mode(data: Buffer$1, useEncryption?: boolean): void;
+    send_enc_mode(data: Buffer$1, useEncryption?: boolean): boolean;
+    /**
+     * The next message ID of call() and deliver() (u16, shared): one no pending request is using, so an
+     * answer or a timeout never settles another request. -1 when all 65536 are waiting.
+     * @returns {number}
+     */
+    nextMid(): number;
     /**
      * Sets a message promise for a given message ID.
      * @param {number} mid - The message ID.
@@ -344,15 +427,56 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * Sends a signal with a tag and arguments.
      * @param {string} tag - The signal tag.
      * @param {...any} args - Arguments for the signal.
+     * @returns {boolean} See signal().
      */
-    publish(tag: string, ...args: any[]): void;
+    publish(tag: string, ...args: any[]): boolean;
     /**
      * Sends a signal with a tag and arguments.
      * @param {string} tag - The signal tag.
      * @param {...any} args - Arguments for the signal.
+     * @returns {boolean} true when the signal was handed to the open connection; false when it was
+     *   dropped here (not connected, destroyed, or over the quota's maxMessageBytes). Nothing is
+     *   queued for later. true does not mean that anyone received it.
      * @throws {TypeError} If tag is not a string.
      */
-    signal(tag: string, ...args: any[]): void;
+    signal(tag: string, ...args: any[]): boolean;
+    /**
+     * True when the server agreed to a capability on this connection.
+     * @param {'SIGNAL_RESULT'|'SENDER'|'RX_SKIP_NOTICE'|'RESUME'} name
+     * @returns {boolean}
+     */
+    can(name: "SIGNAL_RESULT" | "SENDER" | "RX_SKIP_NOTICE" | "RESUME"): boolean;
+    /** sessionStorage key of this connection's resume key. */
+    resumeStorageKey(): string;
+    loadResume(): {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | null;
+    /**
+     * With resume 'session': writes the key of this anonymous CID to sessionStorage now. The client does
+     * this by itself when the page goes away (pagehide); a page that destroys its connections earlier
+     * (in a beforeunload handler) calls it first, since destroy() stops the client's own watching.
+     * Do not call it while the page stays: a tab duplicated then would take the same CID.
+     * @returns {boolean} whether a key was written
+     */
+    saveResume(): boolean;
+    watchResume(): void;
+    unwatchResume(): void;
+    /**
+     * signal() with the server's answer: resolves with the number of connections the message was
+     * handed to (1 for a direct 'cid@topic' message, the subscribers reached for a channel). That the
+     * broker handed it over does not mean a device acted on it.
+     * Rejects with an Error whose code is NO_TARGET (no such CID online), NO_SUBSCRIBER, TOO_BIG,
+     * RATE_LIMITED, DENIED, BAD_TAG, TIMEOUT, CONNECTION_CLOSED (not connected, or closed before the
+     * answer), BUSY (65536 requests are already waiting; not sent) or UNSUPPORTED (the server has no
+     * SIGNAL_RESULT capability: see can()).
+     * @param {string} tag - The signal tag.
+     * @param {...any} args - Arguments for the signal.
+     * @returns {Promise<number>}
+     * @throws {TypeError} If tag is not a string.
+     */
+    deliver(tag: string, ...args: any[]): Promise<number>;
+    signalResult(mid: any, code: any, count: any): any;
     /**
      * Decrypts E2E data.
      * @param {Buffer} data - The encrypted data.
@@ -365,9 +489,10 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @param {string} tag - The signal tag.
      * @param {Buffer} data - The data to encrypt and send.
      * @param {string} key - The encryption key.
+     * @returns {boolean} See signal(); false too when not logged in.
      * @throws {TypeError} If tag is not a string.
      */
-    signal_e2e(tag: string, data: Buffer$1, key: string): void;
+    signal_e2e(tag: string, data: Buffer$1, key: string): boolean;
     /**
      * Sends a request to a target and topic.(remote service call)
      * @param {string} target - The target(service name) of the request.
@@ -424,6 +549,24 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @throws {Error} If called inside a ready handler.
      */
     listen(tag: string, handler: Function): void;
+    /**
+     * Who is on a channel: follows '<channel>$who' (a server with the option presence: { enabled: true }, 10.16.0 or later; else nothing comes) and
+     * keeps the set of CIDs subscribed to the channel. It does not subscribe to the channel itself.
+     * The handler is called on every change with { members, joined, left, count, complete }: joined and
+     * left are arrays of CIDs of this change (both empty for a list; a long list comes in several calls).
+     * complete is false until a list came and when the server only tells the number (count; more than its maxList).
+     * A reconnect brings the list again. Call it in setup code or after ready, like link().
+     * @param {string} channel - A channel ('room') or a home channel ('#room').
+     * @param {Function} [handler]
+     * @returns {{ members: Set<string>, count: number, complete: boolean, stop: Function }}
+     */
+    presence(channel: string, handler?: Function): {
+        members: Set<string>;
+        count: number;
+        complete: boolean;
+        stop: Function;
+    };
+    _presenceSeq: any;
     /**
      * Associates handlers with a local component for scoped teardown.
      * Direct tags (@ or @topic) only register local handlers. Other tags are remembered for
@@ -597,8 +740,9 @@ declare class IO extends IOCore {
     /**
      * Sends data over the WebSocket. Data is dropped while the socket is not open.
      * @param {BufferSource} data - The data to send.
+     * @returns {boolean} true when the data was handed to the open socket.
      */
-    socket_send(data: BufferSource): void;
+    socket_send(data: BufferSource): boolean;
 }
 type MBP = typeof meta_buffer_pack.default;
 type Buffer = Boho.Buffer;

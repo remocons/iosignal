@@ -53,9 +53,14 @@ export class DeviceScanner {
   // known: ids to follow without being found, such as registered devices (rule 1 is skipped for them).
   // discover: false follows only those, and never sends #search.
   // views: true also follows $view, the picture of a device (only a panel that draws it needs it).
-  constructor(io, { id = 'scanner', network = 'local', known = () => [], discover = true, views = false, onChange = () => {}, onSignal = () => {} } = {}) {
+  // events: true also follows <cid>@event of the devices whose $ui has e=1: device.event is the last one,
+  // { name, value, n, at, missed } (missed: sequence numbers skipped since the one before), and
+  // onEvent(device, event) is called for each.
+  constructor(io, { id = 'scanner', network = 'local', known = () => [], discover = true, views = false, events = false, onChange = () => {}, onSignal = () => {}, onEvent = () => {} } = {}) {
     this.io = io
     this.views = views
+    this.events = events
+    this.onEvent = onEvent
     this.id = id
     this.network = network
     this.known = known
@@ -178,9 +183,23 @@ export class DeviceScanner {
     if (this.io.getStateName?.() !== 'ready') return
     for (const device of this.devices.values()) {
       if (device.isGroup || !device.state) continue
-      this.io.signal(device.id + '@', CHECK_COMMAND)
+      this.send(device.id, CHECK_COMMAND)
       this.expect(device.id)
     }
+  }
+
+  // A command to a device. With a server that answers (CAPS.SIGNAL_RESULT, io.deliver) a CID that is
+  // not online is marked unanswered at once instead of after ANSWER_MS; any other failure waits as before.
+  send(id, command) {
+    if (!this.io.can?.('SIGNAL_RESULT')) return this.io.signal(id + '@', command)
+    const device = this.devices.get(id)
+    this.io.deliver(id + '@', command).catch((error) => {
+      if (error?.code !== 'NO_TARGET' || this.devices.get(id) !== device || !this.answerTimers.has(id)) return
+      this.answered(id)
+      device.unanswered = true
+      this.onChange(device)
+    })
+    return true
   }
 
   // Waits ANSWER_MS for a $state of this device; marks it unanswered without one.
@@ -214,7 +233,7 @@ export class DeviceScanner {
     if (typeof id !== 'string' || !id || this.devices.has(id)) return
     const device = {
       id, isGroup: isGroup(id), network: this.network, name: '', group: '', type: '', ui: '', uiText: '', legacyUi: false,
-      schema: null, view: null, broker: '', hasPanel: false, hasView: false, state: '', unanswered: false, closedAt: 0, seenAt: Date.now(), trackedAt: Date.now(),
+      schema: null, view: null, broker: '', hasPanel: false, hasView: false, hasEvent: false, event: null, state: '', unanswered: false, closedAt: 0, seenAt: Date.now(), trackedAt: Date.now(),
     }
     this.devices.set(id, device)
     const link = (field, handler) => this.io.link(this.scope(id), prefix(id) + field, (tag, value, extra) => {
@@ -239,16 +258,36 @@ export class DeviceScanner {
       }
       if (field && part.value) device[key] = part.value
     }
+    // Momentary events (<cid>@event), announced with e=1 in $ui. Not retained: only what comes while followed.
+    let eventLinked = false
+    const followEvent = on => {
+      if (on === eventLinked) return
+      eventLinked = on
+      const eventTag = id + '@event'
+      if (!on) return this.io.unlink(this.scope(id), eventTag)
+      this.io.link(this.scope(id), eventTag, (tag, value) => {
+        this.onSignal(tag, value)
+        const event = parseEvent(value)
+        if (!event || this.devices.get(id) !== device) return
+        const last = device.event
+        const missed = last?.n == null || event.n == null ? 0 : (event.n - last.n - 1) & 255
+        device.event = { ...event, at: Date.now(), missed }
+        device.seenAt = Date.now()
+        this.onEvent(device, device.event)
+        this.onChange(device)
+      })
+    }
     link('name', value => {
       Object.assign(device, parseName(value))
       this.described(device)
     })
     // uiText: the $ui as sent, for keys an app may read that parseUi leaves out (r=1: a board with a remote REPL).
     link('ui', value => {
-      Object.assign(device, { type: '', ui: '', legacyUi: false, schema: null, view: null, broker: '', hasPanel: false, hasView: false }, parseUi(value))
+      Object.assign(device, { type: '', ui: '', legacyUi: false, schema: null, view: null, broker: '', hasPanel: false, hasView: false, hasEvent: false }, parseUi(value))
       device.uiText = typeof value === 'string' ? value.slice(0, UI_MAX) : ''
       follow('schema', device.hasPanel ? 'panel' : '')
       follow('view', device.hasView && this.views ? 'view' : '')
+      followEvent(device.hasEvent && this.events && !device.isGroup)
       this.described(device)
     })
     // extra: an optional object after the state, such as the video on a player.
@@ -258,6 +297,7 @@ export class DeviceScanner {
       device.unanswered = false
       if (value === 'close' && !device.isGroup) {
         device.state = ''
+        device.event = null
         device.closedAt = Date.now() // when the broker said it closed (an app shows "last connected")
         // A known device stays followed: it counts as found (on this network) again only when it answers #notify.
         device.found = false
@@ -275,7 +315,7 @@ export class DeviceScanner {
   command(id, command) {
     const device = this.devices.get(id)
     if (!device?.isGroup) {
-      const sent = this.io.signal(id + '@', command)
+      const sent = this.send(id, command)
       this.expect(id)
       return sent
     }
@@ -314,7 +354,7 @@ export function isExtendedUi(text) {
   return typeof text === 'string' && /^(t|p|v)=/.test(text.trim().split(';')[0])
 }
 
-// $ui: { ui (buttons, comma list), type, hasPanel, hasView, broker, legacyUi }.
+// $ui: { ui (buttons, comma list), type, hasPanel, hasView, hasEvent, broker, legacyUi }.
 // "on,off,toggle" is { ui: 'on,off,toggle', legacyUi: true }; "t=iris.2;p=1;v=1;b=on,off" is
 // { type: 'iris.2', hasPanel: true, hasView: true, ui: 'on,off' }. Unknown keys are left out.
 export function parseUi(text) {
@@ -328,6 +368,7 @@ export function parseUi(text) {
   if (fields.broker) out.broker = fields.broker
   if (fields.p === '1') out.hasPanel = true
   if (fields.v === '1') out.hasView = true
+  if (fields.e === '1') out.hasEvent = true
   return out
 }
 
@@ -339,14 +380,15 @@ export function formatName({ name = '', group = '' } = {}) {
   return category ? `${clean}:${category}` : clean
 }
 
-// $ui text. With a type, panel or picture it is the extended form (t first, then p, v, b, broker);
-// otherwise the plain button list. ';' and line breaks in a value become spaces.
+// $ui text. With a type, panel or picture it is the extended form (t first, then p, v, b, e, broker);
+// otherwise the plain button list. event (e=1: the device sends <cid>@event) needs the extended form: it is
+// left out of a plain button list. ';' and line breaks in a value become spaces.
 // formatUi({ type: 'light.1', view: true }) is "t=light.1;v=1"; formatUi({ ui: 'on,off' }) is "on,off".
-export function formatUi({ type = '', ui = '', panel = false, view = false, broker = '' } = {}) {
+export function formatUi({ type = '', ui = '', panel = false, view = false, event = false, broker = '' } = {}) {
   const clean = value => String(value ?? '').replace(/[;\r\n]/g, ' ').trim()
   if (!type && !panel && !view) return clean(ui)
   return [
-    type && `t=${clean(type)}`, panel && 'p=1', view && 'v=1', ui && `b=${clean(ui)}`, broker && `broker=${clean(broker)}`,
+    type && `t=${clean(type)}`, panel && 'p=1', view && 'v=1', ui && `b=${clean(ui)}`, event && 'e=1', broker && `broker=${clean(broker)}`,
   ].filter(Boolean).join(';')
 }
 
@@ -362,4 +404,39 @@ export function parseObject(text) {
   } catch {
     return null
   }
+}
+
+// <cid>@event: a momentary event, "name" or "name=value" and then its sequence number ";n=<0..255>".
+// parseEvent("press=b1;n=17") is { name: 'press', value: 'b1', n: 17 }; parseEvent("motion;n=3") is
+// { name: 'motion', value: '', n: 3 }. null when the name or the value breaks the rule; n is null when it is
+// missing or not 0..255. Other keys after the first piece are ignored.
+const EVENT_NAME = /^[a-z0-9]{1,15}$/
+const EVENT_VALUE_MAX = 23
+const byteLength = text => new TextEncoder().encode(text).length
+const eventValueOk = value => byteLength(value) <= EVENT_VALUE_MAX && !/[;\u0000-\u001f\u007f]/.test(value)
+
+export function parseEvent(text) {
+  if (typeof text !== 'string') return null
+  const [first, ...rest] = text.split(';')
+  const at = first.indexOf('=')
+  const name = at < 0 ? first : first.slice(0, at)
+  const value = at < 0 ? '' : first.slice(at + 1)
+  if (!EVENT_NAME.test(name) || !eventValueOk(value)) return null
+  let n = null
+  for (const piece of rest) {
+    if (!piece.startsWith('n=')) continue
+    const digits = piece.slice(2)
+    n = /^[0-9]{1,3}$/.test(digits) && Number(digits) <= 255 ? Number(digits) : null
+  }
+  return { name, value, n }
+}
+
+// The text of an event, '' when the name or the value breaks the rule. n is taken modulo 256; without n
+// (null or undefined) the event has no sequence number.
+// formatEvent({ name: 'press', value: 'b1', n: 17 }) is "press=b1;n=17".
+export function formatEvent({ name = '', value = '', n = null } = {}) {
+  const text = value == null ? '' : String(value)
+  if (!EVENT_NAME.test(String(name)) || !eventValueOk(text)) return ''
+  const head = text === '' ? String(name) : `${name}=${text}`
+  return n == null || !Number.isInteger(Number(n)) ? head : `${head};n=${Number(n) & 255}`
 }

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { parseName, formatName, isExtendedUi, parseUi, formatUi } from '../../devices/shared/discovery.js';
+import { parseName, formatName, isExtendedUi, parseUi, formatUi, parseEvent, formatEvent } from '../../devices/shared/discovery.js';
 import { parseState } from '../../devices/shared/state.js';
 import { parseList, validateSchema, fillState } from '../../devices/shared/schema.js';
 import { isChannelKey, applyCommand } from '../../devices/shared/simulate.js';
@@ -30,9 +30,9 @@ test('$state: key=value pairs', () => {
   }
 });
 
-test('channel keys and all=N', () => {
+test('channel keys, all=N and on/off/toggle', () => {
   for (const { key, channel } of cases.channelKey.cases) assert.equal(isChannelKey(key), channel, JSON.stringify(key));
-  for (const { state, command, fields, changed } of cases.allCommand.cases) {
+  for (const { state, command, fields, changed } of [...cases.allCommand.cases, ...cases.powerCommand.cases]) {
     const { _, ...before } = parseState(state);
     const result = applyCommand(before, command);
     assert.deepEqual(result.state, fields, `${state} ${command}`);
@@ -47,4 +47,11 @@ test('fillState: compact state filled from fallback keys', () => {
     const { _, ...filled } = fillState(schema.controls, parseState(state));
     assert.deepEqual(filled, fields, state);
   }
+});
+
+test('<cid>@event: parse and format, e=1 in $ui', () => {
+  for (const { input, event } of cases.event.cases) assert.deepEqual(parseEvent(input), event, JSON.stringify(input));
+  for (const { input, output } of cases.formatEvent.cases) assert.equal(formatEvent(input), output, JSON.stringify(input));
+  for (const { input, event } of cases.uiEvent.cases) assert.equal(parseUi(input).hasEvent === true, event, JSON.stringify(input));
+  for (const { input, output } of cases.uiEvent.format) assert.equal(formatUi(input), output, JSON.stringify(input));
 });

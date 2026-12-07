@@ -103,6 +103,11 @@ declare namespace PAYLOAD_TYPE {
     let MJSON: number;
     let MBA: number;
 }
+/**
+ * Order of the u32 values in a QUOTA message (after the type byte). Only ever append: a client reads
+ * the fields it knows and an older client the first one.
+ */
+declare const QUOTA_FIELDS: readonly string[];
 type IOMsg = {
     SERVER_READY: number;
     CID_REQ: number;
@@ -122,6 +127,10 @@ type IOMsg = {
     SUBSCRIBE_REQ: number;
     UNSUBSCRIBE: number;
     SERVER_SIGNAL: number;
+    SERVER_CAPS: number;
+    RX_SKIPPED: number;
+    SIGNAL_FROM: number;
+    SIGNAL_RES: number;
     IAM: number;
     IAM_RES: number;
     SET: number;
@@ -147,6 +156,10 @@ declare namespace IOMsg {
     export { AUTH_CLEAR_1 as AUTH_CLEAR };
     export let SERVER_REDIRECT: number;
     export let QUOTA: number;
+    export let ENC_MODE: number;
+    export let SERVER_CAPS: number;
+    export let RX_SKIPPED: number;
+    export let CID_KEY: number;
     export let LOOP: number;
     export let ECHO: number;
     export let PING: number;
@@ -159,6 +172,8 @@ declare namespace IOMsg {
     export let SUBSCRIBE_REQ: number;
     export let UNSUBSCRIBE: number;
     export let SERVER_SIGNAL: number;
+    export let SIGNAL_FROM: number;
+    export let SIGNAL_RES: number;
     export let IAM: number;
     export let IAM_RES: number;
     export let SET: number;
@@ -171,13 +186,48 @@ declare namespace IOMsg {
     export let OVER_SIZE: number;
     export let OVER_FLOW: number;
 }
+/**
+ * Capability bits of CID_REQ and SERVER_CAPS. Only ever append.
+ * SIGNAL_RESULT: the client sends SIGNAL_REQ and reads SIGNAL_RES (io.deliver()).
+ * SENDER: the client reads SIGNAL_FROM (io.from).
+ * RX_SKIP_NOTICE: the client reads RX_SKIPPED ('rx_skipped').
+ * RESUME: the client reads CID_KEY and resumes its anonymous CID when it connects again (io.resumed).
+ */
+declare const CAPS: Readonly<{
+    SIGNAL_RESULT: 1;
+    SENDER: 2;
+    RX_SKIP_NOTICE: 4;
+    RESUME: 8;
+}>;
+declare namespace SIGNAL_CODE {
+    let OK: number;
+    let NO_TARGET: number;
+    let NO_SUBSCRIBER: number;
+    let TOO_BIG: number;
+    let RATE_LIMITED: number;
+    let DENIED: number;
+    let BAD_TAG: number;
+}
 type STATUS = {
     OK: number;
+    NOT_FOUND: number;
+    DENIED: number;
+    BAD_REQUEST: number;
+    RATE_LIMITED: number;
+    UNAVAILABLE: number;
     ERROR: number;
 };
 declare namespace STATUS {
-    let OK: number;
-    let ERROR: number;
+    let OK_1: number;
+    export { OK_1 as OK };
+    export let NOT_FOUND: number;
+    let DENIED_1: number;
+    export { DENIED_1 as DENIED };
+    export let BAD_REQUEST: number;
+    let RATE_LIMITED_1: number;
+    export { RATE_LIMITED_1 as RATE_LIMITED };
+    export let UNAVAILABLE: number;
+    export let ERROR: number;
 }
 
 /**
@@ -294,11 +344,15 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @type {boolean}
      */
     TLS: boolean;
+    set encMode(mode: number);
     /**
-     * Encryption mode.
+     * Encryption mode of what this client sends (ENC_MODE). While logged in without TLS, setting NO also
+     * tells the server (IOMsg.ENC_MODE, sent encrypted) to send plain to this connection; AUTO or YES
+     * turns that back. A server with security.requireEncryption keeps encrypting (and closes a client
+     * that then sends plain signals); an older server ignores the message and keeps encrypting.
      * @type {number}
      */
-    encMode: number;
+    get encMode(): number;
     /**
      * Indicates if authentication is used.
      * @type {boolean}
@@ -330,12 +384,78 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      */
     mid: number;
     /**
-     * This connection's quota as told by the server (QUOTA). maxMessageBytes: largest message
-     * send() passes on; null: no limit (also until the server tells).
-     * @type {{ maxMessageBytes: number | null }}
+     * Capabilities this client asks the server for when it connects (CAPS bits). Set before the
+     * connection opens to ask for fewer; 0 sends the plain one-byte CID_REQ of older clients.
+     * @type {number}
+     */
+    wantCaps: number;
+    /**
+     * True when this connection took back the anonymous CID of the one before it (CAPS.RESUME): io.cid
+     * is unchanged and those who subscribed to its tags still receive them. Set before 'ready'.
+     * @type {boolean}
+     */
+    resumed: boolean;
+    /**
+     * Where the resume key of an anonymous CID is kept. 'memory' (default): this object, so the CID
+     * survives a reconnect. 'session' (browsers): also over a reload of the page, through
+     * sessionStorage. The key is written there only while the page is hidden away (pagehide) and taken
+     * out when a page loads, so a duplicated tab never gets a copy and two tabs never fight for one
+     * CID. Set before the connection opens. Without sessionStorage it is the same as 'memory'.
+     * @type {'memory'|'session'}
+     */
+    resume: "memory" | "session";
+    /**
+     * With resume 'session': tells the connections of one page to the same URL apart (each keeps its own
+     * key). Give each a fixed name, e.g. 'light1'; the default '' is for a page's only connection.
+     * @type {string}
+     */
+    resumeName: string;
+    _resume: {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | null;
+    _resumeLoaded: boolean;
+    _resumeWatch: {
+        target: typeof globalThis;
+        hide: () => void;
+        show: () => void;
+    } | null;
+    _resuming: boolean;
+    _resumeOk: boolean;
+    /**
+     * Capabilities agreed with the server on this connection (CAPS bits); 0 with an older server and
+     * while not connected. See can().
+     * @type {number}
+     */
+    caps: number;
+    /**
+     * The CID that sent the direct message ('@topic') now being handled, when the server tells it
+     * (CAPS.SENDER); null otherwise and outside a handler. Read it inside the handler, before any await.
+     * @type {string|null}
+     */
+    from: string | null;
+    /**
+     * This connection's quota as told by the server (QUOTA); null: no limit, or not told (also until
+     * the server tells, and the fields after maxMessageBytes from a server before 10.9.0).
+     * maxMessageBytes: largest message send() passes on. msgPerSec, bytesPerSec: what the server
+     * accepts a second, msgBurst: messages it accepts at once (over these it drops messages),
+     * bytesBurst: bytes it accepts at once (a server before bytesBurst: null, read bytesPerSec then).
+     * retainSize, retainTags, retainBytes: one retained value, and the retained tags and bytes of
+     * this connection.
+     * @type {{ maxMessageBytes: number | null, msgPerSec: number | null, msgBurst: number | null, bytesPerSec: number | null, retainSize: number | null, retainTags: number | null, retainBytes: number | null, bytesBurst: number | null }}
      */
     quota: {
         maxMessageBytes: number | null;
+        msgPerSec: number | null;
+        msgBurst: number | null;
+        bytesPerSec: number | null;
+        retainSize: number | null;
+        retainTags: number | null;
+        retainBytes: number | null;
+        bytesBurst: number | null;
     };
     /**
      * Server settings.
@@ -490,8 +610,14 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
     /**
      * Sends data over the WebSocket.
      * @param {Buffer} data - The data buffer to send.
+     * @returns {boolean} true when the data was handed to the open socket; false when it was dropped
+     *   (the socket is not open, or the data is over the quota's maxMessageBytes).
      */
-    send(data: Buffer$1): void;
+    send(data: Buffer$1): boolean;
+    _encMode: number | undefined;
+    /** Tells the server how to send to this connection when that differs from what it was told last. */
+    syncEncMode(afterLogin?: boolean): void;
+    _serverPlain: boolean | undefined;
     /**
      * Determines if encryption should be used based on current mode and TLS status.
      * @returns {boolean}
@@ -502,8 +628,15 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * Like an unconnected socket, a destroyed instance silently drops the data.
      * @param {Buffer} data - The data buffer to send.
      * @param {boolean} [useEncryption] - Optional. Force encryption or not. If undefined, uses default policy.
+     * @returns {boolean} true when the data was handed to the open socket (see send()).
      */
-    send_enc_mode(data: Buffer$1, useEncryption?: boolean): void;
+    send_enc_mode(data: Buffer$1, useEncryption?: boolean): boolean;
+    /**
+     * The next message ID of call() and deliver() (u16, shared): one no pending request is using, so an
+     * answer or a timeout never settles another request. -1 when all 65536 are waiting.
+     * @returns {number}
+     */
+    nextMid(): number;
     /**
      * Sets a message promise for a given message ID.
      * @param {number} mid - The message ID.
@@ -520,15 +653,56 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * Sends a signal with a tag and arguments.
      * @param {string} tag - The signal tag.
      * @param {...any} args - Arguments for the signal.
+     * @returns {boolean} See signal().
      */
-    publish(tag: string, ...args: any[]): void;
+    publish(tag: string, ...args: any[]): boolean;
     /**
      * Sends a signal with a tag and arguments.
      * @param {string} tag - The signal tag.
      * @param {...any} args - Arguments for the signal.
+     * @returns {boolean} true when the signal was handed to the open connection; false when it was
+     *   dropped here (not connected, destroyed, or over the quota's maxMessageBytes). Nothing is
+     *   queued for later. true does not mean that anyone received it.
      * @throws {TypeError} If tag is not a string.
      */
-    signal(tag: string, ...args: any[]): void;
+    signal(tag: string, ...args: any[]): boolean;
+    /**
+     * True when the server agreed to a capability on this connection.
+     * @param {'SIGNAL_RESULT'|'SENDER'|'RX_SKIP_NOTICE'|'RESUME'} name
+     * @returns {boolean}
+     */
+    can(name: "SIGNAL_RESULT" | "SENDER" | "RX_SKIP_NOTICE" | "RESUME"): boolean;
+    /** sessionStorage key of this connection's resume key. */
+    resumeStorageKey(): string;
+    loadResume(): {
+        id: Uint8Array<ArrayBuffer>;
+        key: string;
+    } | null;
+    /**
+     * With resume 'session': writes the key of this anonymous CID to sessionStorage now. The client does
+     * this by itself when the page goes away (pagehide); a page that destroys its connections earlier
+     * (in a beforeunload handler) calls it first, since destroy() stops the client's own watching.
+     * Do not call it while the page stays: a tab duplicated then would take the same CID.
+     * @returns {boolean} whether a key was written
+     */
+    saveResume(): boolean;
+    watchResume(): void;
+    unwatchResume(): void;
+    /**
+     * signal() with the server's answer: resolves with the number of connections the message was
+     * handed to (1 for a direct 'cid@topic' message, the subscribers reached for a channel). That the
+     * broker handed it over does not mean a device acted on it.
+     * Rejects with an Error whose code is NO_TARGET (no such CID online), NO_SUBSCRIBER, TOO_BIG,
+     * RATE_LIMITED, DENIED, BAD_TAG, TIMEOUT, CONNECTION_CLOSED (not connected, or closed before the
+     * answer), BUSY (65536 requests are already waiting; not sent) or UNSUPPORTED (the server has no
+     * SIGNAL_RESULT capability: see can()).
+     * @param {string} tag - The signal tag.
+     * @param {...any} args - Arguments for the signal.
+     * @returns {Promise<number>}
+     * @throws {TypeError} If tag is not a string.
+     */
+    deliver(tag: string, ...args: any[]): Promise<number>;
+    signalResult(mid: any, code: any, count: any): any;
     /**
      * Decrypts E2E data.
      * @param {Buffer} data - The encrypted data.
@@ -541,9 +715,10 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @param {string} tag - The signal tag.
      * @param {Buffer} data - The data to encrypt and send.
      * @param {string} key - The encryption key.
+     * @returns {boolean} See signal(); false too when not logged in.
      * @throws {TypeError} If tag is not a string.
      */
-    signal_e2e(tag: string, data: Buffer$1, key: string): void;
+    signal_e2e(tag: string, data: Buffer$1, key: string): boolean;
     /**
      * Sends a request to a target and topic.(remote service call)
      * @param {string} target - The target(service name) of the request.
@@ -600,6 +775,24 @@ declare class IOCore extends EventEmitter<string | symbol, any> {
      * @throws {Error} If called inside a ready handler.
      */
     listen(tag: string, handler: Function): void;
+    /**
+     * Who is on a channel: follows '<channel>$who' (a server with the option presence: { enabled: true }, 10.16.0 or later; else nothing comes) and
+     * keeps the set of CIDs subscribed to the channel. It does not subscribe to the channel itself.
+     * The handler is called on every change with { members, joined, left, count, complete }: joined and
+     * left are arrays of CIDs of this change (both empty for a list; a long list comes in several calls).
+     * complete is false until a list came and when the server only tells the number (count; more than its maxList).
+     * A reconnect brings the list again. Call it in setup code or after ready, like link().
+     * @param {string} channel - A channel ('room') or a home channel ('#room').
+     * @param {Function} [handler]
+     * @returns {{ members: Set<string>, count: number, complete: boolean, stop: Function }}
+     */
+    presence(channel: string, handler?: Function): {
+        members: Set<string>;
+        count: number;
+        complete: boolean;
+        stop: Function;
+    };
+    _presenceSeq: any;
     /**
      * Associates handlers with a local component for scoped teardown.
      * Direct tags (@ or @topic) only register local handlers. Other tags are remembered for
@@ -700,7 +893,7 @@ declare class IOCongSocket extends IOCore {
     keepConnection(): void;
     createConnection(url: any): void;
     onTCPSocketMessage(data: any): void;
-    socket_send(data: any): void;
+    socket_send(data: any): boolean;
 }
 
 declare class IOWS extends IOCore {
@@ -708,7 +901,7 @@ declare class IOWS extends IOCore {
     keepConnection(): void;
     createConnection(url: any): void;
     onWebSocketMessage(data: any): void;
-    socket_send(data: any): void;
+    socket_send(data: any): boolean;
 }
 
 /**
@@ -726,14 +919,14 @@ declare class IOWS extends IOCore {
 declare class AddressLimiter {
     /**
      * @param {() => object} getLimits returns the limits in force (see connectionLimits)
-     * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open', count: number, ms: number) => any }} [options]
+     * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open' | 'anonymous' | 'penalty', count: number, ms: number) => any }} [options]
      *   onLimit: called once when an address starts being limited (ms: for how long; 0 for 'open').
      */
     constructor(getLimits: () => object, { onLimit }?: {
-        onLimit?: (ip: string, reason: "new" | "failed" | "open", count: number, ms: number) => any;
+        onLimit?: (ip: string, reason: "new" | "failed" | "open" | "anonymous" | "penalty", count: number, ms: number) => any;
     });
     getLimits: () => object;
-    onLimit: ((ip: string, reason: "new" | "failed" | "open", count: number, ms: number) => any) | null;
+    onLimit: ((ip: string, reason: "new" | "failed" | "open" | "anonymous" | "penalty", count: number, ms: number) => any) | null;
     addresses: Map<any, any>;
     refused: {
         new: number;
@@ -741,6 +934,11 @@ declare class AddressLimiter {
         open: number;
     };
     rateLimited: number;
+    penalties: number;
+    /** An address that is never counted: loopback, private, or in connectionLimits.exempt. */
+    exempt(ip: any): any;
+    /** Is ip under an anonymous penalty now? Kept while the address has open connections. */
+    penalized(ip: any, now?: number): boolean;
     /**
      * A new connection from ip: true to accept it (it is then counted as open; call closed() when it
      * ends), false to close it at once. Its reason is in lastRefusal.
@@ -764,7 +962,9 @@ declare class AddressLimiter {
      * it may pass, else the limit it went over ('msgPerAddressPerSec' | 'bytesPerAddressPerSec'). Token
      * buckets holding one second, kept on the address's entry while it has open connections.
      */
-    takeRate(ip: any, bytes: any, now?: number): "msgPerAddressPerSec" | "bytesPerAddressPerSec" | null;
+    takeRate(ip: any, bytes: any, now?: number, wallNow?: number): "msgPerAddressPerSec" | "bytesPerAddressPerSec" | null;
+    /** Calls onLimit('anonymous') once per window for an address at maxAnonymousPerAddress. */
+    noteAnonymousFull(ip: any, count: any): void;
     /** Open connections counted for an address (0 for an exempt one). */
     openCount(ip: any): any;
     #private;
@@ -778,24 +978,37 @@ declare class AddressLimiter {
  * files) and a new file is started. maxBytes 0 turns rotation off. Another process may rotate the
  * same path (or logrotate may move it): the logger then reopens the path instead of rotating again.
  * With logrotate, `copytruncate` also works (writes append at the current end).
+ *
+ * maxDays: no line is kept longer than this. The file is also rotated every maxDays / (keep + 1) days, and
+ * an old file is deleted before its first line gets too old. Checked once an hour while the logger is used
+ * (expire()); 0 keeps files until keep pushes them out.
  */
 declare class FileLogger {
     /**
      * @param {string} path
-     * @param {{ maxBytes?: number, keep?: number }} [options] defaults: 10 MiB, 5 old files
+     * @param {{ maxBytes?: number, keep?: number, maxDays?: number, mode?: number }} [options] defaults: 10 MiB,
+     *   5 old files, no age limit; mode: permissions of a new file (default by umask)
      */
-    constructor(path: string, { maxBytes, keep }?: {
+    constructor(path: string, { maxBytes, keep, maxDays, mode }?: {
         maxBytes?: number;
         keep?: number;
+        maxDays?: number;
+        mode?: number;
     });
     path: string;
     maxBytes: number;
     keep: number;
+    maxAgeMs: number;
+    mode: number;
+    startedAt: number;
+    expireAt: number;
     file: number;
     ino: number;
     size: number;
     retryAt: number;
     dropped: number;
+    /** maxDays: rotates a current file that is old enough and deletes old files that are too old. */
+    expire(now?: number): void;
     /** Appends one line (a newline is added). Returns false when the line was dropped. */
     writeLine(line: any): boolean;
     /** Appends a text line, prefixed with the time (ISO 8601, UTC). */
@@ -811,6 +1024,88 @@ declare class FileLogger {
  */
 declare class JsonLinesLogger extends FileLogger {
     write(record: any): boolean;
+}
+/**
+ * The connection log (serverOption.fileLogger.connection), JSON Lines. Every record has run (changes
+ * when the server starts again, as ssid then starts at 1), ssid, ip, transport and cid.
+ *   ready   the connection got its CID, or another one by logging in: login ('anonymous', 'resumed' or
+ *           the role), cidReq (bytes of CID_REQ: 1 an old client, 5 with a receive size, 9 with
+ *           capabilities), rxLimit and site (a browser's Origin host) when there are
+ *   silent  silentMs after its CID it has not signaled, subscribed or called: a client that could not
+ *           take the CID, or one that only waits for direct messages
+ *   close   seconds it lasted, rx and tx (messages, heartbeats included), subs, used, reason
+ * A connection that never got a CID has only 'close', with cid ''. Never a key, a tag or a payload.
+ */
+declare class ConnectionLog extends JsonLinesLogger {
+    constructor(path: any, options?: {});
+    run: string;
+    silentMs: any;
+    waiting: Map<any, any>;
+    timer: NodeJS.Timeout;
+    ready(remote: any, cidReq: any): void;
+    sweep(now?: number): void;
+    closed(remote: any, reason: any): void;
+    /** Ends the silent checks. Lines of connections that close later are still written. */
+    stop(): void;
+    #private;
+}
+
+declare class AnonymousCid {
+    /**
+     * @param {object} manager
+     * @param {{ mode: string, secret: string|Uint8Array|null, resume: boolean, graceMs: number,
+     *   maxReservedPerAddress: number|null }} options  checked by the Server
+     */
+    constructor(manager: object, options: {
+        mode: string;
+        secret: string | Uint8Array | null;
+        resume: boolean;
+        graceMs: number;
+        maxReservedPerAddress: number | null;
+    });
+    manager: object;
+    mode: string;
+    secret: Buffer<ArrayBuffer> | null;
+    resume: boolean;
+    graceMs: number;
+    maxReservedPerAddress: number | null;
+    nextIndex: Map<any, any>;
+    reservations: Map<any, any>;
+    waiting: Map<any, any>;
+    counters: {
+        issued: number;
+        resumed: number;
+        resumeFailed: number;
+        expired: number;
+    };
+    timer: NodeJS.Timeout | null;
+    /** CAPS bits this adds to what the server offers. */
+    get caps(): 0 | 8;
+    /** A CID for this connection from its address, or null (not IPv4, or every index is taken): the caller issues a random one. */
+    issue(remote: any): string | null;
+    /**
+     * After CID_RES: a resume key for an anonymous connection that asked for it and holds an address CID.
+     * The key itself is not kept, only what Boho derives from it.
+     */
+    sendKey(remote: any): void;
+    reserved(cid: any): boolean;
+    /**
+     * A login whose ID starts with '?'. True: the connection now holds its old CID (remote.resumed) and
+     * AUTH_RES was sent. False: nothing changed; the caller answers AUTH_FAIL at once.
+     */
+    tryResume(remote: any, authReq: any): boolean;
+    failed(): boolean;
+    /**
+     * The connection that owned a reserved CID closed: the reservation waits graceMs for it to come
+     * back. retainedTags: the CID tags it had retained; their channels keep their subscribers
+     * meanwhile and go when the reservation ends.
+     * @returns {boolean} true when the CID stays reserved
+     */
+    release(remote: any, retainedTags: any): boolean;
+    /** Ends a reservation and removes the CID channels kept for it. */
+    drop(cid: any): void;
+    sweep(now?: number): void;
+    close(): void;
 }
 
 /**
@@ -1084,19 +1379,33 @@ declare class Manager {
         hostRejected: number;
         hostDenied: number;
         connectionsRefused: number;
+        retainRefused: number;
+        retainSharedRefused: number;
+        anonymousRefused: number;
+        heartbeatClosed: number;
+        slowPeerClosed: number;
+        coalesceHeld: number;
+        coalesceReplaced: number;
     };
+    slowPeers: Set<any>;
+    slowPeerTimer: any;
     addressLimiter: AddressLimiter;
     authManager: any;
-    connectionLogger: FileLogger | undefined;
+    connectionLogger: ConnectionLog | null;
     attackLogger: FileLogger | undefined;
     remotes: Set<any>;
     cid2remote: Map<any, any>;
+    anonymousCids: AnonymousCid | null;
     accountConnectionCounts: Map<any, any>;
     retain_messages: Map<any, any>;
     retain_owner: Map<any, any>;
     retainOwners: Map<any, any>;
     retainExpiry: Map<any, any>;
     retainBytes: number;
+    retainAnonymousBytes: number;
+    retainAnonymousChannelTags: number;
+    retainGroups: Map<any, any>;
+    addressRemotes: Map<any, any>;
     channel_map: Map<any, any>;
     hosts: HostTable;
     CHANNEL_PREFIX: string;
@@ -1134,8 +1443,21 @@ declare class Manager {
     heartbeatTick(): void;
     /** A socket from ip is being accepted: false when a per-address limit refuses it (close it then). */
     admitConnection(ip: any): boolean;
+    /**
+     * An anonymous connection is about to signal or subscribe for the first time: true when its
+     * address has a place for it (it then counts until it logs in or closes). Otherwise it is told once
+     * (quota_exceeded), what it sends is dropped, and it is closed after auth.failCloseMs unless it has
+     * logged in by then: closing at once would only make it reconnect at once.
+     */
+    admitAnonymous(remote: any): boolean;
     onAddressLimit(ip: any, reason: any, count: any, ms: any): void;
     addRemote(socket: any, req: any): void;
+    /**
+     * Another connection takes over this one's CID (a duplicate login, a resume): it is closed and leaves
+     * its channels now. Its socket may end much later (a network that went silent sends no close), and
+     * presence watchers would then hear '-cid' after the new connection's '+cid'.
+     */
+    replaceRemote(old: any): void;
     removeRemote(remote: any): void;
     serverSignal(obj: any): void;
     getSignalTag(buffer: any): string;
@@ -1143,22 +1465,51 @@ declare class Manager {
     deligateSignal(remote: any, tag: any, ...args: any[]): void;
     adminSignal(cid: any, message: any): "no cid" | undefined;
     serverSignalTo(tag: any, ...args: any[]): "no cid" | undefined;
-    sender(tag: any, remote: any, message: any): (string | number)[];
+    sender(tag: any, remote: any, message: any, tagBytes: any): (string | number)[];
     deliver(tag: any, message: any, fanout: any, publisher?: null): number | null;
+    get slowPeerOptions(): any;
+    holdForSlowPeer(remote: any, key: any, message: any, limit: any): boolean;
+    flushSlowPeer(remote: any, limit?: any): boolean | undefined;
+    watchSlowPeer(remote: any): void;
     hostPublish(host: any, tag: any, message: any): number;
-    retainFits(message: any, freed: any, ownerBytes: any, budget: any): boolean;
+    retainScope(remote: any): Readonly<{
+        anonymous: false;
+        groupKey: null;
+    }> | {
+        anonymous: boolean;
+        groupKey: string | null;
+    };
+    chargeRetain(scope: any, bytes: any, channelTags: any): void;
+    retainSharedFits(scope: any, size: any, freed: any, oldScope: any, newChannelTag: any, remote: any): boolean;
+    retainRefused(remote: any, shared: any): void;
     retainCopy(message: any): Buffer<ArrayBuffer>;
     storeCidRetain(key: any, message: any, remote: any): void;
-    retainOwner(key: any): any;
+    clearCidRetains(remote: any): void;
+    releaseAddress(remote: any): void;
+    retainOwner(key: any, scope?: Readonly<{
+        anonymous: false;
+        groupKey: null;
+    }>): any;
     storeChannelRetain(tag: any, message: any, remote: any, host?: null): void;
     orphanChannelRetains(remote: any): void;
     expireChannelRetains(now?: number): void;
     dropChannelRetain(tag: any): void;
     releaseChannelRetain(tag: any, size: any): void;
     subscribe(chArr: any, remote: any): any;
+    get presenceOptions(): any;
+    /** A channel's member-list tag or key: ends with '$who' and is not a CID tag ('cid@topic'). */
+    isWhoTag(tag: any): any;
+    /** The tag clients use for a channel key: 'CH:room' → 'room', '<home>#x' → '#x'. */
+    userTag(key: any): any;
+    /** To the watchers of a channel (subscribers of its '$who'): '+cid' or '-cid', or '*<n>' over maxList. */
+    presenceChange(key: any, remote: any, sign: any, cid?: any): void;
+    /** A connection got another CID (login() on an anonymous one) and keeps its channels: '-old', '+new'. */
+    presenceRename(remote: any, oldCid: any): void;
+    /** To one new watcher: '=cid,cid' (continued with '&cid,…' past 200 bytes or its receive limit), or '*<n>'. */
+    sendPresenceList(whoKey: any, remote: any): void;
     unsubscribe(chArr: any, remote: any): void;
     anonymousCidRandom(size: any): Buffer<ArrayBuffer>;
-    issueAnonymousCid(): string | null;
+    issueAnonymousCid(remote?: null): string | null;
     closeRemoteByCId(cid: any): 0 | 1;
     close(): void;
 }
@@ -1334,6 +1685,8 @@ declare class Server extends EventEmitter$1<[never]> {
      *   options.maxPayload: largest WebSocket message and CongSocket frame in bytes (default 32 MiB).
      *   options.maxBufferedBytes: close a peer whose unsent data exceeds this (default 64 MiB).
      *   options.membersOnly: only authenticated connections may send signals or subscribe.
+     *   options.capabilities: { signalResult, sender, rxSkipNotice } protocol features offered to
+     *   clients that ask for them (all true by default).
      *   options.connectionLimits: { newPerAddressPerMin, failedPerAddressPerMin, maxPerAddress,
      *   msgPerAddressPerSec, bytesPerAddressPerSec, windowMs, exempt } per public address, merged over
      *   serverOption.connectionLimits (all 0 = off by default); false turns them off.
@@ -1388,6 +1741,10 @@ declare class Server extends EventEmitter$1<[never]> {
     logStats: any;
     trustProxy: any;
     membersOnly: boolean;
+    presence: any;
+    slowPeer: any;
+    capabilities: any;
+    anonymousCid: any;
     connectionLimits: any;
     serviceNames: Set<any>;
     services: Map<any, any>;
@@ -1497,12 +1854,35 @@ declare namespace serverOption {
     export let trustProxy: string;
     export let maxBufferedBytes: number;
     export let membersOnly: boolean;
+    export namespace presence {
+        let enabled: boolean;
+        let maxList: number;
+    }
+    export namespace slowPeer {
+        let coalesceBytes: number;
+    }
+    export namespace capabilities {
+        let signalResult: boolean;
+        let sender: boolean;
+        let rxSkipNotice: boolean;
+    }
+    export namespace anonymousCid {
+        let mode: string;
+        let secret: null;
+        let resume: boolean;
+        let graceMs: number;
+        let maxReservedPerAddress: null;
+    }
     export namespace connectionLimits {
         let newPerAddressPerMin: number;
         let failedPerAddressPerMin: number;
         let maxPerAddress: number;
         let msgPerAddressPerSec: number;
         let bytesPerAddressPerSec: number;
+        let msgBurstPerAddress: number;
+        let maxAnonymousPerAddress: number;
+        let anonymousPenaltyCount: number;
+        let anonymousPenaltyMs: number;
         let windowMs: number;
         let exempt: never[];
     }
@@ -1518,14 +1898,19 @@ declare namespace serverOption {
     export let anonymousQuota: null;
     export let deliveryPolicy: null;
     export namespace retain {
-        let enabled: boolean;
-        let limitSize: null;
-        let limitCounter: null;
-        let tagsPerOwner: null;
-        let bytesPerOwner: null;
-        let anonymousGraceMs: number;
-        let bytesPerConnection: null;
-        let bytesTotal: null;
+        let enabled_1: boolean;
+        export { enabled_1 as enabled };
+        export let limitSize: null;
+        export let limitCounter: null;
+        export let tagsPerOwner: null;
+        export let bytesPerOwner: null;
+        export let anonymousGraceMs: number;
+        export let bytesPerConnection: null;
+        export let bytesTotal: null;
+        export let bytesPerAddress: null;
+        export let channelTagsPerAddress: null;
+        export let bytesAnonymous: null;
+        export let channelTagsAnonymous: null;
     }
     export namespace fileLogger {
         namespace connection {
@@ -1533,6 +1918,7 @@ declare namespace serverOption {
             let path: string;
             let maxBytes: number;
             let keep: number;
+            let maxDays: number;
         }
         namespace auth {
             let use_1: boolean;
@@ -1544,6 +1930,8 @@ declare namespace serverOption {
             export { maxBytes_1 as maxBytes };
             let keep_1: number;
             export { keep_1 as keep };
+            let maxDays_1: number;
+            export { maxDays_1 as maxDays };
         }
         namespace attack {
             let use_2: boolean;
@@ -1554,6 +1942,8 @@ declare namespace serverOption {
             export { maxBytes_2 as maxBytes };
             let keep_2: number;
             export { keep_2 as keep };
+            let maxDays_2: number;
+            export { maxDays_2 as maxDays };
         }
     }
     export namespace auth_1 {
@@ -1694,7 +2084,7 @@ declare class RedisService {
 declare function getSignalPack(tag: any, ...args: any[]): Buffer<ArrayBufferLike>;
 declare function parsePayload(args: any): {
     type: number;
-    buffer: Buffer<ArrayBufferLike> | Uint8Array<ArrayBuffer> | null | undefined;
+    buffer: Uint8Array<ArrayBuffer> | Buffer<ArrayBufferLike> | null | undefined;
 };
 declare function getPayloadFromSignalPack(signalPack: any): any;
 
@@ -1784,7 +2174,8 @@ declare class BohoAuth {
      *   onAuthEvent: called with { type, did, cid, uid, ip, oldIp, socketType, oldSocketType, reason, at }
      *   for 'replaced' (keepNew evicted the old connection) and 'duplicate_rejected' (keepOld), and
      *   { type: 'auth_fail', did, cid, uid, ip, socketType, reason: kind, at } for a failed login of an
-     *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key'). An unknown ID
+     *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key', or 'disabled' for
+     *   the right key of an ID the key provider marks authInfo.disabled, 'old_key' for authInfo.oldKey). An unknown ID
      *   has no event: it is only counted in the summary.
      *   socketType/oldSocketType are 'websocket' or 'congsocket'.
      *   Errors and rejected promises are logged and never affect authentication.
@@ -1868,4 +2259,4 @@ declare class BohoAuth {
 
 declare const version: string;
 
-export { BohoAuth, CongRx, ENC_MODE, FileKeyProvider, FileLogger, IOWS as IO, IOCongSocket, IOMsg, LocalKeyProvider, PAYLOAD_TYPE, ROLES, RedisKeyProvider, RedisService, SIZE_LIMIT, STATE, STATUS, Server, StringKeyProvider, checkLoginId, defaultQuota, delay, getIPv4HexString, getLocalAddress, getPayloadFromSignalPack, getSignalPack, hasRole, isPrivateIP, numberWithCommas, pack, parsePayload, replyService, serverOption, sudoService, version };
+export { BohoAuth, CAPS, CongRx, ENC_MODE, FileKeyProvider, FileLogger, IOWS as IO, IOCongSocket, IOMsg, LocalKeyProvider, PAYLOAD_TYPE, QUOTA_FIELDS, ROLES, RedisKeyProvider, RedisService, SIGNAL_CODE, SIZE_LIMIT, STATE, STATUS, Server, StringKeyProvider, checkLoginId, defaultQuota, delay, getIPv4HexString, getLocalAddress, getPayloadFromSignalPack, getSignalPack, hasRole, isPrivateIP, numberWithCommas, pack, parsePayload, replyService, serverOption, sudoService, version };

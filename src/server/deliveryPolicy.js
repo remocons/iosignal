@@ -132,7 +132,7 @@ export function deliveryAllowed(target, sender) {
   const policy = target.rxPolicy
   if (!policy) return true
   if (sender === target) return true
-  const authorized = sender.boho?.isAuthorized === true
+  const authorized = sender.boho?.isAuthorized === true && !sender.resumed
   const uid = typeof sender.uid === 'string' && sender.uid ? sender.uid : null
   if (uid === policy.owner) return true
   if (authorized && sender.role === 'admin') return true

@@ -56,6 +56,8 @@ export function checkLoginId(id) {
   if (typeof id !== 'string' || !id || new TextEncoder().encode(id).byteLength > 8) {
     throw new RangeError(`login ID must be 1-8 bytes: ${typeof id === 'string' ? id : typeof id}`)
   }
+  // '?' starts an anonymous CID's resume ID (server/AnonymousCid.js).
+  if (id[0] === '?') throw new RangeError(`login ID must not start with '?': ${id}`)
   return id
 }
 

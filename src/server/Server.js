@@ -53,7 +53,8 @@ function integer(name, value, min, max = Number.MAX_SAFE_INTEGER) {
 const positive = (name, value) => integer(name, value, 1)
 const nonNegative = (name, value) => integer(name, value, 0)
 const positiveOrNull = (name, value) => value === null ? null : positive(name, value)
-const QUOTA_LIMITS = ['maxMessageBytes', 'fanout', 'msgPerSec', 'bytesPerSec', 'maxConnections', 'maxSubscriptions', 'deliveriesPerSec']
+const QUOTA_LIMITS = ['maxMessageBytes', 'fanout', 'msgPerSec', 'bytesPerSec', 'maxConnections', 'maxSubscriptions', 'deliveriesPerSec',
+  'msgBurst', 'bytesBurst', 'maxBufferedBytes', 'retainSize', 'retainTags', 'retainBytes', 'retainAccountBytes']
 
 // This Server's quota profiles: the defaults with each given profile merged over its default
 // (a new name starts from no limits). Every limit is a positive integer or null (unlimited).
@@ -119,6 +120,8 @@ export class Server extends EventEmitter {
    *   options.maxPayload: largest WebSocket message and CongSocket frame in bytes (default 32 MiB).
    *   options.maxBufferedBytes: close a peer whose unsent data exceeds this (default 64 MiB).
    *   options.membersOnly: only authenticated connections may send signals or subscribe.
+   *   options.capabilities: { signalResult, sender, rxSkipNotice } protocol features offered to
+   *   clients that ask for them (all true by default).
    *   options.connectionLimits: { newPerAddressPerMin, failedPerAddressPerMin, maxPerAddress,
    *   msgPerAddressPerSec, bytesPerAddressPerSec, windowMs, exempt } per public address, merged over
    *   serverOption.connectionLimits (all 0 = off by default); false turns them off.
@@ -160,7 +163,8 @@ export class Server extends EventEmitter {
     // retain and quotas may be adjusted on a running server, e.g. server.quotas.basic.fanout = 50.
     this.retain = group('retain', options.retain, {
       enabled: boolean, limitSize: positiveOrNull, limitCounter: positiveOrNull, tagsPerOwner: positiveOrNull,
-      bytesPerOwner: positiveOrNull, anonymousGraceMs: nonNegative, bytesPerConnection: positiveOrNull, bytesTotal: positiveOrNull });
+      bytesPerOwner: positiveOrNull, anonymousGraceMs: nonNegative, bytesPerConnection: positiveOrNull, bytesTotal: positiveOrNull,
+      bytesPerAddress: positiveOrNull, channelTagsPerAddress: positiveOrNull, bytesAnonymous: positiveOrNull, channelTagsAnonymous: positiveOrNull });
     this.quotas = quotaProfiles(options.quotas);
     this.anonymousQuota = options.anonymousQuota !== undefined ? options.anonymousQuota : serverOption.anonymousQuota;
     if (this.anonymousQuota !== null && !Object.hasOwn(this.quotas, this.anonymousQuota)) {
@@ -183,6 +187,28 @@ export class Server extends EventEmitter {
       throw new RangeError("trustProxy must be true, false, 'private' or a positive integer");
     }
     this.membersOnly = boolean('membersOnly', options.membersOnly ?? serverOption.membersOnly);
+    // Channel member lists ('<channel>$who'); see serverOption.presence.
+    this.presence = Object.freeze(group('presence', options.presence, { enabled: boolean, maxList: positive }));
+    // Slow subscribers get the newest retained value only; see serverOption.slowPeer.
+    this.slowPeer = Object.freeze(group('slowPeer', options.slowPeer, { coalesceBytes: positiveOrNull }));
+    // Protocol features offered to clients (CAPS); see serverOption.capabilities.
+    this.capabilities = Object.freeze(group('capabilities', options.capabilities,
+      { signalResult: boolean, sender: boolean, rxSkipNotice: boolean }));
+    // Anonymous CID form and resume; see serverOption.anonymousCid.
+    this.anonymousCid = Object.freeze(group('anonymousCid', options.anonymousCid, {
+      mode: (name, value) => { if (value !== 'random' && value !== 'address') throw new RangeError(`${name} must be 'random' or 'address'`) },
+      secret: (name, value) => {
+        if (value === null) return
+        const size = typeof value === 'string' ? Buffer.byteLength(value) : value instanceof Uint8Array ? value.byteLength : -1
+        if (size < 16) throw new RangeError(`${name} must be a string or bytes of 16 bytes or more`)
+      },
+      resume: boolean, graceMs: nonNegative, maxReservedPerAddress: positiveOrNull }));
+    if (this.anonymousCid.mode === 'address' && this.anonymousCid.secret === null) {
+      throw new RangeError("anonymousCid.secret is required with anonymousCid.mode 'address'")
+    }
+    if (this.anonymousCid.resume && this.anonymousCid.mode !== 'address') {
+      throw new RangeError("anonymousCid.resume needs anonymousCid.mode 'address'")
+    }
     // Per-address connection limits (AddressLimiter); adjustable later on server.connectionLimits.
     this.connectionLimits = connectionLimits(options.connectionLimits, serverOption.connectionLimits);
     this.serviceNames = new Set()
@@ -405,11 +431,11 @@ export class Server extends EventEmitter {
     this.on(service, (remote, req) => {
       try {
         if (!service_module.checkPermission(remote, req)) {
-          remote.response(req.mid, STATUS.ERROR, "NO_PERMISSION.");
+          remote.response(req.mid, STATUS.DENIED, "NO_PERMISSION.");
           return;
         }
         if (!service_module.commands.includes(req.topic)) {
-          remote.response(req.mid, STATUS.ERROR, "UNKNOWN_COMMAND");
+          remote.response(req.mid, STATUS.NOT_FOUND, "UNKNOWN_COMMAND");
           return;
         }
         // Keep synchronous invocation and the service receiver; also observe async failures.

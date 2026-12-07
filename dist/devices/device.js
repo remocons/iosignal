@@ -30,13 +30,15 @@ export function checkDefinition(definition) {
  *   schema      a screen of its own ($panel, the same format as the type files)
  *   view        a picture of its own ($view), e.g. { kind: 'bulb', on: 'on' }
  *   state       the first state, { key: 'value' }
+ *   events      true: the device sends momentary events with device.event() ($ui gets e=1; needs type, schema or view)
  *   channel     '#name': a member of a group channel instead of a device of its own
  *   onReady(device), onCommand(command, device), onTick(device) every `every` ms (default 2000), onStop(device)
  *     onCommand returns true when it handled the command; otherwise on, off, toggle, key=value, all=1/0 and ? are
  *     handled for it. Every command is answered with $state either way.
  *
  * The device object handed to the functions: device.state, device.cid, device.set(patch) (changes and sends $state),
- * device.publish(), device.signal(tag, ...values), device.listen(tag, handler), device.log(...args).
+ * device.publish(), device.event(name, value) (a momentary event on <cid>@event, numbered for you),
+ * device.signal(tag, ...values), device.listen(tag, handler), device.log(...args).
  *
  * @param {object} definition
  * @param {object} io an iosignal client (IO from 'iosignal' or 'iosignal/io', IOCongSocket)

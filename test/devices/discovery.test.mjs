@@ -39,7 +39,7 @@ async function setup(t, options = {}) {
 		for (const io of clients) io.destroy();
 		await new Promise((resolve) => server.close(resolve));
 	});
-	return { app, scanner, connect };
+	return { app, scanner, connect, server };
 }
 
 test('$name과 버튼 목록 $ui 장치(기본 방식)를 찾아 버튼으로 제어한다', async (t) => {
@@ -303,6 +303,32 @@ test('명령 뒤 2초 안에 $state가 없으면 응답 없음, 다음 $state에
 	assert.equal(device.unanswered, false, 'an answered command is not marked');
 });
 
+test('서버가 전달 결과를 알려 주면 접속해 있지 않은 장치는 기다리지 않고 응답 없음', async (t) => {
+	const { app, scanner, connect, server } = await setup(t);
+	assert.equal(app.can('SIGNAL_RESULT'), true);
+	const board = await connect();
+	board.link('test', '#search', () => board.signal('#notify', board.cid));
+	board.listen('@', () => board.signal('@$state', 'on=1'));
+	board.signal('@$name', 'Lamp');
+	board.signal('@$ui', 't=light.1');
+	board.signal('@$state', 'on=0');
+	await delay(30);
+	scanner.search();
+	await until(() => scanner.devices.get(board.cid)?.state, 'state');
+	const device = scanner.devices.get(board.cid);
+
+	// Online: handed over, answered, not marked.
+	assert.equal(scanner.command(board.cid, 'on'), true);
+	await until(() => device.state === 'on=1', 'answer');
+	assert.equal(device.unanswered, false);
+
+	// The CID is no longer routed (as a device whose card is still shown but is gone): NO_TARGET, marked at once.
+	server.manager.cid2remote.delete(board.cid);
+	scanner.command(board.cid, 'off');
+	await until(() => device.unanswered, 'marked');
+	assert.equal(scanner.answerTimers.has(board.cid), false);
+});
+
 test('search({ check: true })는 보이는 장치에 ?를 보내고 답이 없는 장치를 표시한다', async (t) => {
 	const { scanner, connect } = await setup(t);
 	const live = await connect();
@@ -324,4 +350,48 @@ test('search({ check: true })는 보이는 장치에 ?를 보내고 답이 없�
 	assert.deepEqual(received, ['?']);
 	assert.equal(scanner.devices.get(live.cid).unanswered, false);
 	assert.equal(scanner.devices.get(dead.cid).unanswered, true);
+});
+
+// 순간 사건(<cid>@event): $ui에 e=1인 장치만, events 스캐너만 구독한다. 보관되지 않으므로 구독한 뒤의 것만 받는다.
+test('e=1 장치의 @event는 events 스캐너만 구독하고, 마지막 사건과 놓친 수를 안다', async (t) => {
+	const { app, scanner, connect } = await setup(t);
+	const board = await connect();
+	board.signal('@$name', '버튼:현관');
+	board.signal('@$ui', 't=switch2.1;e=1');
+	board.signal('@$state', 's1=0;s2=0');
+	const plain = await connect();
+	plain.signal('@$name', '전등');
+	plain.signal('@$ui', 't=light.1');
+	plain.signal('@$state', 'on=0');
+	const io = await connect();
+	const got = [];
+	const listening = new DeviceScanner(io, { id: 'listening', events: true, onEvent: (device, event) => got.push([device.id, event.name, event.value, event.n, event.missed]) });
+	t.after(() => listening.dispose());
+	await delay(30);
+	for (const s of [scanner, listening]) { s.track(board.cid); s.track(plain.cid); }
+	await until(() => listening.devices.get(board.cid)?.state && listening.devices.get(plain.cid)?.state && scanner.devices.get(board.cid)?.state, 'tracked');
+	assert.equal(scanner.devices.get(board.cid).hasEvent, true);
+	assert.equal(app.channels.has(board.cid + '@event'), false, '사건을 쓰지 않는 앱은 구독하지 않는다');
+	assert.ok(io.channels.has(board.cid + '@event'));
+	assert.equal(io.channels.has(plain.cid + '@event'), false, 'e=1이 없는 장치는 구독하지 않는다');
+	await delay(30);
+
+	board.signal('@event', 'press=b1;n=254');
+	board.signal('@event', 'press=b1;n=255');
+	board.signal('@event', 'press=b1;n=2'); // 0과 1을 놓침
+	board.signal('@event', 'Bad Name;n=3'); // 규칙에 어긋난 사건은 버린다
+	board.signal('@event', 'ring');
+	await until(() => got.length === 4, 'events');
+	assert.deepEqual(got, [
+		[board.cid, 'press', 'b1', 254, 0], [board.cid, 'press', 'b1', 255, 0], [board.cid, 'press', 'b1', 2, 2], [board.cid, 'ring', '', null, 0],
+	]);
+	const device = listening.devices.get(board.cid);
+	assert.equal(device.event.name, 'ring');
+	assert.equal(device.state, 's1=0;s2=0', '사건은 상태를 바꾸지 않는다');
+	assert.equal(scanner.devices.get(board.cid).event, null);
+
+	// e=1이 빠진 $ui가 오면 구독을 끊는다.
+	board.signal('@$ui', 't=switch2.1');
+	await until(() => !io.channels.has(board.cid + '@event'), 'unlinked');
+	assert.equal(device.hasEvent, false);
 });

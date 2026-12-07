@@ -8,7 +8,8 @@ export const serverOption = {
   heartbeatInterval: 50000, // ms between liveness checks
   heartbeatGrace: 5000,     // extra ms a peer has to answer before it is closed
   // Max bytes for a single WebSocket message and CongSocket frame. Bounds pre-auth memory use per
-  // connection (ws defaults to 100 MiB); see Remote.rxFrameLimit().
+  // connection (ws defaults to 100 MiB). A connection whose quota has a smaller maxMessageBytes is
+  // held to that before a message is buffered; see Remote.rxFrameLimit().
   maxPayload: 32 * 1024 * 1024,
   // When to use X-Forwarded-For / X-Forwarded-Proto of a WebSocket request:
   // 'private' only if the connecting peer is a loopback/private address, e.g. a reverse proxy on
@@ -21,6 +22,50 @@ export const serverOption = {
   // Only authenticated connections may send signals or subscribe; an anonymous one that tries
   // gets AUTH_CLEAR and is closed.
   membersOnly: false,
+  // Who is on a channel: a subscriber of '<channel>$who' (also '#x$who' on the home channel) is told the
+  // CIDs subscribed to <channel>: '=a,b' the list (continued with '&c,d'), then '+cid' and '-cid' as they
+  // come and go; '*<n>' only the number while there are more than maxList. Only the server writes these
+  // tags. Nothing is stored; a channel nobody watches costs one map lookup per (un)subscription.
+  // Off by default (2026-12-07): every join and leave goes to every watcher, so a room whose members all
+  // watch costs the square of its size, and the sender's quota does not count these messages. Off: an
+  // ordinary retained channel tag.
+  presence: {
+    enabled: false,
+    maxList: 500,
+  },
+  // A subscriber that reads slowly. coalesceBytes (on by default since 10.16.0; null: off): while a connection has more unsent bytes
+  // than this, retained signals (tags with '$', such as a device's $state) are not written to it but
+  // held, one per tag, the newest replacing the one before; they go out in the order first held once
+  // its unsent bytes fall under half. It then gets the last value of each tag instead of every value in
+  // between. Other signals are not held, so a held value may arrive after a later plain signal.
+  // With null nothing is held: every value is queued and a connection over maxBufferedBytes is closed.
+  // Keep it well under maxBufferedBytes (and a quota profile's), or the connection is closed first.
+  slowPeer: {
+    coalesceBytes: 256 * 1024,
+  },
+  // Protocol features a client may ask for in CID_REQ (see CAPS in constants.js). Features, not limits:
+  // on by default. signalResult: SIGNAL_REQ is answered with SIGNAL_RES. sender: direct messages carry
+  // their sender (SIGNAL_FROM). rxSkipNotice: a message skipped for the client's receive limit is told.
+  capabilities: {
+    signalResult: true,
+    sender: true,
+    rxSkipNotice: true,
+  },
+  // Anonymous CIDs. mode 'random' (default): '?' + 4 random characters, new on every connection.
+  // mode 'address': '?' + 10 characters made from the client's IPv4 address and a per-address index with
+  // secret (required: a string or bytes of 16 bytes or more; changing it changes every anonymous CID).
+  // An old client (a one-byte CID_REQ: IOSignal Arduino before 9) gets a random CID in either mode: some of
+  // them cannot take 11 characters.
+  // resume (address mode only): a client that asks for it gets a key and takes its CID back when it
+  // connects again from the same address within graceMs; subscribers of the CID's tags stay meanwhile.
+  // maxReservedPerAddress: CIDs kept for disconnected clients of one address (null: no limit).
+  anonymousCid: {
+    mode: 'random',
+    secret: null,
+    resume: false,
+    graceMs: 60 * 60 * 1000,
+    maxReservedPerAddress: null,
+  },
   // Connections per public address, checked when a socket is accepted (see AddressLimiter):
   // newPerAddressPerMin new connections, failedPerAddressPerMin connections that ended without a
   // CID (refused logins, Boho 2.x and broken clients) in windowMs, and maxPerAddress open at once.
@@ -36,6 +81,16 @@ export const serverOption = {
     maxPerAddress: 0,
     msgPerAddressPerSec: 0,
     bytesPerAddressPerSec: 0,
+    msgBurstPerAddress: 0, // messages the address's bucket holds (0: one second of msgPerAddressPerSec)
+    // Anonymous connections one address may use at a time. One counts from its first signal or
+    // subscription until it logs in or closes; a further one is told (quota_exceeded) and closed
+    // after auth.failCloseMs unless it logs in. Logins are never counted.
+    maxAnonymousPerAddress: 0,
+    // An address whose anonymous connections went over msg/bytesPerAddressPerSec in
+    // anonymousPenaltyCount different seconds of windowMs gets no new anonymous connection for
+    // anonymousPenaltyMs. Its open connections and its logins are not touched.
+    anonymousPenaltyCount: 0,
+    anonymousPenaltyMs: 10 * 60 * 1000,
     windowMs: 60000,
     exempt: []
   },
@@ -63,10 +118,19 @@ export const serverOption = {
   //   maxMessageBytes: largest message the connection may send (larger: OVER_SIZE, dropped)
   //   fanout:          most subscribers one channel publish is delivered to
   //   msgPerSec, bytesPerSec: sustained receive rate (token bucket, 1 s burst); over: dropped
+  //   msgBurst:        messages the bucket holds instead of one second of msgPerSec (a start-up or a
+  //                    page sends several at once)
+  //   bytesBurst:      bytes the bucket holds instead of one second of bytesPerSec (low on average,
+  //                    much at once: a page's first messages, a large retained value)
   //   maxConnections:  connections of one account (uid) at a time; over: the login fails
   //   maxSubscriptions: tags one connection may be subscribed to at a time; over: the tag is left out
   //   deliveriesPerSec: subscribers the connection's publishes reach per second in all (token bucket,
   //                    1 s burst; msgPerSec × fanout without it); over: a publish reaches fewer, like fanout
+  //   maxBufferedBytes: unsent bytes after which the connection is closed (default: the Server's maxBufferedBytes)
+  //   retainSize, retainTags, retainBytes: a retained value must be smaller than retainSize; the tags and
+  //                    bytes one connection may retain under its CID, and again as channel values
+  //                    (default: retain.limitSize, limitCounter/tagsPerOwner, bytesPerConnection/bytesPerOwner)
+  //   retainAccountBytes: retained bytes of all connections of one account (uid) together
   quotas: {},
   anonymousQuota: null, // profile of a connection that has not authenticated (null: unlimited)
 
@@ -88,16 +152,28 @@ export const serverOption = {
     bytesPerOwner: null,
     anonymousGraceMs: 60 * 60 * 1000,
     // CID retains of one connection (removed with it), and all retained messages of the server.
-    // A value over budget is not stored, and removes the value it would have replaced.
+    // A value over the writer's own budget is not stored, and removes the writer's value it would
+    // have replaced. A value refused by a shared budget (below, bytesTotal, limitCounter) leaves the
+    // stored one.
     bytesPerConnection: null,
-    bytesTotal: null
+    bytesTotal: null,
+    // All anonymous connections of one public address together (CID and channel values, and what
+    // they left in the grace pool); loopback, private and exempt addresses are not counted.
+    bytesPerAddress: null,
+    channelTagsPerAddress: null,
+    // The share of bytesTotal and limitCounter that anonymous writers may hold: the rest stays
+    // free for logins whatever anonymous connections do.
+    bytesAnonymous: null,
+    channelTagsAnonymous: null
   },
 
   // --- Process-wide: read directly where used, not per Server ---
 
   // File logs, off by default. Each file is rotated at maxBytes into path.1 … path.<keep>
   // (maxBytes 0: never). A write error is reported once and never stops the server.
-  // connection, attack: text lines with an ISO time. auth: JSON Lines (one object per line), see
+  // maxDays: no line is kept longer than this many days (0, the default: no age limit).
+  // connection: JSON Lines, who connected (address and CID), when and why it ended, see ConnectionLog;
+  // readable by the server's user only. attack: text lines with an ISO time. auth: JSON Lines (one object per line), see
   // BohoAuth; level 'normal' writes logins, failed logins of known IDs, address blocks and the
   // failure summaries; 'all' also every failed attempt (unknown IDs, blocked addresses, bad packets).
   // A BohoAuth's fileLog option overrides auth for that instance.
@@ -106,20 +182,23 @@ export const serverOption = {
       use: false,
       path: 'connection.log',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     },
     auth: {
       use: false,
       path: 'auth.log',
       level: 'normal',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     },
     attack: {
       use: false,
       path: 'attack.log',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     }
   },
 

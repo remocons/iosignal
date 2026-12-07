@@ -1,7 +1,2 @@
-
-export const STATUS = {
-  OK: 0,
-  //0~127: success
-  //128~255: fail
-  ERROR: 255
-}
+// Service response status codes: one table, kept in common/constants.js.
+export { STATUS } from '../common/constants.js'

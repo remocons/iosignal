@@ -77,18 +77,23 @@ define('io-w-buttons', class extends Widget {
   update() {
     if (!this.spec.key) return
     for (const button of this.shadowRoot.querySelectorAll('button')) {
-      button.classList.toggle('active', button.dataset.value === this.value())
+      const on = button.dataset.value === this.value()
+      button.classList.toggle('active', on)
+      button.setAttribute('aria-pressed', on)
     }
   }
 })
 
 define('io-w-switch', class extends Widget {
   build() {
+    // The button is the 44px touch area; ::before draws the 52x28 track, ::after the knob.
     this.html(`<style>
-      button { position: relative; width: 46px; min-height: 26px; height: 26px; padding: 0; border-radius: 13px; background: var(--_raised); transition: background .15s; }
-      button::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: var(--_text); transition: left .15s; }
-      button[aria-checked=true] { background: var(--_accent); border-color: var(--_accent); }
-      button[aria-checked=true]::after { left: 23px; background: var(--_on-accent); }
+      button { position: relative; flex: none; width: 56px; height: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 16px; background: none; }
+      button::before { content: ''; position: absolute; left: 2px; right: 2px; top: 8px; bottom: 8px; border: 1px solid var(--_line); border-radius: 14px; background: var(--_raised); transition: background .15s, border-color .15s; }
+      button::after { content: ''; position: absolute; top: 12px; left: 6px; width: 20px; height: 20px; border-radius: 50%; background: var(--_muted); transition: left .15s, background .15s; }
+      button[aria-checked=true]::before { background: var(--_accent); border-color: var(--_accent); }
+      button[aria-checked=true]::after { left: 30px; background: var(--_on-accent); }
+      button:hover:not(:disabled)::before { border-color: var(--_accent); }
     </style><div class="field inline"><span class="label"></span><button role="switch" aria-checked="false"></button></div>`)
     this.$('.label').textContent = this.label()
     this.$('button').setAttribute('aria-label', this.label())
@@ -112,7 +117,9 @@ define('io-w-slider', class extends Widget {
     // track: 'hue' draws the color wheel on the track (same as remocon.kr).
     const hue = this.spec.track === 'hue' ? `input { -webkit-appearance: none; appearance: none; height: 22px; border-radius: 11px; border: 1px solid var(--_line);
         background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
-      input::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%; background: var(--thumb, #fff); border: 3px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); }` : ''
+      input::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; border-radius: 50%; background: var(--thumb, #fff); border: 3px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); }
+      input::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: var(--thumb, #fff); border: 3px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); }
+      input::-moz-range-track { background: transparent; }` : ''
     this.html(`<style>input { width: 100%; accent-color: var(--_accent); margin: 0; }${hue}</style>
       <label class="field"><span class="label"><span></span><output></output></span>
       <input type="range" min="${min}" max="${max}" step="${step}"></label>`)
@@ -164,29 +171,145 @@ define('io-w-select', class extends Widget {
       this.emit(renderCommand(this.spec.cmd, event.target.value))
     }
   }
+  // A value that is not one of the options (or none yet) shows a disabled '선택', not the first option.
   update() {
-    if (!this.held() && this.value() !== undefined) this.$('select').value = this.value()
+    if (this.held()) return
+    const select = this.$('select')
+    const value = this.value() ?? ''
+    const known = this.spec.options.some(option => option.value === value)
+    let blank = select.querySelector('option[data-blank]')
+    if (!known && !blank) {
+      blank = new Option('선택', '')
+      blank.disabled = true
+      blank.dataset.blank = ''
+      select.prepend(blank)
+    }
+    if (known) blank?.remove()
+    select.value = known ? value : ''
   }
   set state(state) { this.pendingUntil = 0; super.state = state }
   get state() { return super.state }
 })
 
+// "#rrggbb" <-> HSV (h 0-360, s and v 0-1) for the color map (same as remocon.kr's color.js).
+const hex2 = n => Math.round(Math.min(255, Math.max(0, n))).toString(16).padStart(2, '0')
+function hexFromHsv(h, s, v = 1) {
+  h = ((h % 360) + 360) % 360
+  s = Math.min(1, Math.max(0, s))
+  v = Math.min(1, Math.max(0, v))
+  const f = n => {
+    const k = (n + h / 60) % 6
+    return v - v * s * Math.max(0, Math.min(k, 4 - k, 1))
+  }
+  return `#${hex2(f(5) * 255)}${hex2(f(3) * 255)}${hex2(f(1) * 255)}`
+}
+function hsvFromHex(hex) {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex ?? '')
+  if (!m) return { h: 0, s: 0, v: 1 }
+  const [r, g, b] = m.slice(1).map(x => parseInt(x, 16) / 255)
+  const max = Math.max(r, g, b)
+  const d = max - Math.min(r, g, b)
+  let h = 0
+  if (d) {
+    if (max === r) h = ((g - b) / d) % 6
+    else if (max === g) h = (b - r) / d + 2
+    else h = (r - g) / d + 4
+    h = (h * 60 + 360) % 360
+  }
+  return { h, s: max ? d / max : 0, v: max }
+}
+
+// Color: the swatch opens a color map below it, the same on every device (browsers' own pickers differ):
+// across is the hue, down the saturation (top full, bottom white); arrow keys move it. '직접 선택' opens the
+// browser's picker for dark colors or an exact value. Values go one at a time like the slider.
+const HEX = /^#[0-9a-fA-F]{6}$/
 define('io-w-color', class extends Widget {
+  shown = '#ffffff'
   build() {
-    this.html(`<style>input { width: 46px; height: 30px; padding: 0; border: 1px solid var(--_line); border-radius: 6px; background: none; }</style>
-      <label class="field inline"><span class="label"></span><input type="color"></label>`)
-    this.$('.label').textContent = this.label()
+    this.html(`<style>
+      .swatch { flex: none; width: 56px; height: 40px; min-height: 40px; padding: 0; border-radius: 10px; }
+      .map { position: relative; height: 140px; border: 1px solid var(--_line); border-radius: 10px; touch-action: none; cursor: crosshair;
+        background: linear-gradient(to bottom, transparent, #fff), linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
+      .marker { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .5); pointer-events: none; }
+      .direct { display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--_muted); font-size: 12px; }
+      .direct input { width: 32px; height: 24px; padding: 0; border: 1px solid var(--_line); border-radius: 6px; background: none; }
+      .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .head .label { flex: 1; }
+    </style><div class="field">
+      <div class="head"><span class="label" id="label"><span></span><output></output></span>
+        <button type="button" class="swatch" aria-labelledby="label" aria-expanded="false" aria-controls="map"></button></div>
+      <div class="map" id="map" role="slider" tabindex="0" aria-labelledby="label" aria-valuemin="0" aria-valuemax="360" hidden><span class="marker"></span></div>
+      <label class="direct" hidden>직접 선택 <input type="color"></label></div>`)
+    this.$('.label span').textContent = this.label()
     const throttle = this.throttle = createThrottle(value => this.emit(renderCommand(this.spec.cmd, value)), 200, globalThis, { answerMs: ANSWER_MS })
-    this.$('input').oninput = event => { this.hold(); throttle.call(event.target.value) }
-    this.$('input').onchange = event => throttle.flush(event.target.value)
+    const map = this.$('.map')
+    this.$('.swatch').onclick = () => {
+      const open = map.hidden
+      map.hidden = !open
+      this.$('.direct').hidden = !open
+      this.$('.swatch').setAttribute('aria-expanded', open)
+    }
+    const pick = (event, final) => {
+      const r = map.getBoundingClientRect()
+      const x = Math.min(1, Math.max(0, (event.clientX - r.left) / r.width))
+      const y = Math.min(1, Math.max(0, (event.clientY - r.top) / r.height))
+      this.choose(hexFromHsv(x * 360, 1 - y), final)
+    }
+    let dragging = false
+    map.onpointerdown = event => {
+      if (this.disabled) return
+      dragging = true
+      map.setPointerCapture?.(event.pointerId)
+      pick(event, false)
+    }
+    map.onpointermove = event => { if (dragging) pick(event, false) }
+    map.onpointerup = map.onpointercancel = event => {
+      if (!dragging) return
+      dragging = false
+      pick(event, true)
+    }
+    map.onkeydown = event => {
+      const step = { ArrowLeft: [-10, 0], ArrowRight: [10, 0], ArrowUp: [0, 0.1], ArrowDown: [0, -0.1] }[event.key]
+      if (!step || this.disabled) return
+      event.preventDefault()
+      const { h, s } = hsvFromHex(this.shown)
+      this.choose(hexFromHsv(h + step[0], s + step[1]), true)
+    }
+    this.$('.direct input').oninput = event => this.choose(event.target.value)
+    this.$('.direct input').onchange = event => this.choose(event.target.value, true)
+  }
+  choose(value, final = false) {
+    this.hold()
+    this.paint(value)
+    if (final) this.throttle.flush(value)
+    else this.throttle.call(value)
+  }
+  paint(value) {
+    this.shown = value
+    const { h, s } = hsvFromHex(value)
+    this.$('output').textContent = value
+    this.$('.swatch').style.background = value
+    const map = this.$('.map')
+    map.setAttribute('aria-valuenow', Math.round(h))
+    map.setAttribute('aria-valuetext', value)
+    Object.assign(this.$('.marker').style, { left: `${h / 360 * 100}%`, top: `${(1 - s) * 100}%`, background: value })
+    this.$('.direct input').value = value
+  }
+  refresh() {
+    super.refresh()
+    this.$('.map')?.setAttribute('aria-disabled', this.disabled)
   }
   update() {
-    if (!this.held() && /^#[0-9a-fA-F]{6}$/.test(this.value() ?? '')) this.$('input').value = this.value()
+    if (this.held()) return
+    this.paint(HEX.test(this.value() ?? '') ? this.value().toLowerCase() : '#ffffff')
   }
+  // Like the slider: while choosing, answers are for values sent earlier, so the color on screen stays until
+  // the device reports that same color (or PENDING_MS passes). Only a change of this key is the device's answer.
   set state(state) {
     const before = this.value()
+    if (String(state?.[this.spec.key] ?? '').toLowerCase() === this.shown) this.pendingUntil = 0
     super.state = state
-    if (this.value() !== before) this.throttle?.answered() // only a change of this key is the device's answer
+    if (this.value() !== before) this.throttle?.answered()
   }
   get state() { return super.state }
   disconnectedCallback() { this.throttle?.cancel() }
@@ -227,8 +350,8 @@ define('io-w-pad', class extends Widget {
   build() {
     const keys = [['up', '위', '▲'], ['left', '왼쪽', '◀'], ['ok', '확인', '●'], ['right', '오른쪽', '▶'], ['down', '아래', '▼']]
     this.html(`<style>
-      .pad { display: grid; grid-template-areas: '. up .' 'left ok right' '. down .'; grid-template-columns: repeat(3, 42px); gap: 4px; justify-content: center; }
-      button { width: 42px; height: 42px; padding: 0; }
+      .pad { display: grid; grid-template-areas: '. up .' 'left ok right' '. down .'; grid-template-columns: repeat(3, 48px); gap: 6px; justify-content: center; }
+      button { width: 48px; height: 48px; padding: 0; border-radius: 50%; }
     </style><div class="field">${this.spec.label ? `<span class="label">${escape(this.spec.label)}</span>` : ''}<div class="pad">
       ${keys.map(([value, label, glyph]) => `<button style="grid-area:${value}" aria-label="${label}" data-value="${value}">${glyph}</button>`).join('')}
     </div></div>`)
@@ -245,11 +368,11 @@ define('io-w-text', class extends Widget {
     this.html(`<style>
       .row { display: flex; gap: 6px; }
       input { flex: 1; min-width: 0; min-height: 34px; padding: 0 10px; border: 1px solid var(--_line); border-radius: 8px; background: var(--_bg); }
-      input[aria-invalid=true] { border-color: #d33; }
-      .error { margin: 0; color: #d33; font-size: 12px; }
+      input[aria-invalid=true] { border-color: var(--_error); }
+      .error { margin: 0; color: var(--_error); font-size: 12px; }
     </style><form class="field"><label class="label"><span></span><output></output></label>
       <div class="row"><input type="text" autocomplete="off" spellcheck="false"><button type="submit">보내기</button></div>
-      <p class="error" role="alert" hidden></p></form>`)
+      <p class="error" id="error" role="alert" hidden></p></form>`)
     const input = this.$('input')
     this.$('.label span').textContent = this.label()
     input.setAttribute('aria-label', this.label())
@@ -271,8 +394,10 @@ define('io-w-text', class extends Widget {
   showError(message) {
     this.$('.error').textContent = message
     this.$('.error').hidden = !message
-    if (message) this.$('input').setAttribute('aria-invalid', 'true')
-    else this.$('input').removeAttribute('aria-invalid')
+    for (const [name, value] of [['aria-invalid', 'true'], ['aria-describedby', 'error']]) {
+      if (message) this.$('input').setAttribute(name, value)
+      else this.$('input').removeAttribute(name)
+    }
   }
   update() {
     if (this.held()) return
@@ -365,7 +490,13 @@ define('io-controls', class extends HTMLElement {
     this.#media = media ?? {}
     for (const widget of this.shadowRoot.querySelectorAll('io-w-image')) widget.media = this.#media
   }
+  // Widgets are rebuilt only when the screen really changes: hosts often hand over an equal new array with
+  // each state (remocon.kr's card), and a rebuild would close an open color map or drop a slider drag.
+  #controlsText = null
   set controls(controls) {
+    const text = JSON.stringify(controls ?? [])
+    if (text === this.#controlsText) return
+    this.#controlsText = text
     this.#controls = controls ?? []
     this.shadowRoot.replaceChildren(styleOf(), ...this.#controls.map(spec => this.element(spec)))
     this.#state = fillState(this.#controls, this.#state)

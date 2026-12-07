@@ -2,16 +2,22 @@ import { performance } from 'node:perf_hooks'
 import MBP from 'meta-buffer-pack'
 import Boho from 'boho'
 import { serverOption } from './serverOption.js';
-import { IOMsg, ENC_MODE, STATE } from '../common/constants.js'
+import { IOMsg, ENC_MODE, STATE, QUOTA_FIELDS, STATUS, CAPS, SIGNAL_CODE } from '../common/constants.js'
+import { RESUME_ID_MARK } from './AnonymousCid.js'
 
 const decoder = new TextDecoder()
+
+// The CAPS bits a server offers, from its capabilities option (all of them without a Server).
+const serverCaps = (c, anonymousCids) => (c?.signalResult === false ? 0 : CAPS.SIGNAL_RESULT) |
+  (c?.sender === false ? 0 : CAPS.SENDER) | (c?.rxSkipNotice === false ? 0 : CAPS.RX_SKIP_NOTICE) |
+  (anonymousCids?.caps ?? 0)
 
 // With security.requireEncryption, what a logged-in connection without TLS may not send in plain.
 // PING, PONG, CID_REQ, ECHO and CLOSE carry nothing and stay plain, as clients send them.
 // Boho 2.x (SHA-256 based) login request code, before Boho 3 (Ascon). Answered with AUTH_FAIL.
 const CLASSIC_AUTH_REQ = 0xB1
 
-const PLAINTEXT_REFUSED = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ,
+const PLAINTEXT_REFUSED = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ,
   IOMsg.UNSUBSCRIBE, IOMsg.CALL, IOMsg.IAM])
 
 const NB = MBP.NB
@@ -45,6 +51,9 @@ class EmptyMap extends Map {
   set() { throw new TypeError('read-only empty map: use RemoteCore.writableRetainSignal()') }
 }
 const NO_RETAINS = new EmptyMap()
+
+// What an anonymous connection needs a place for (see Manager.admitAnonymous).
+const ANONYMOUS_USE = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ])
 
 // No limits: the quota of a connection without a profile (the default, see serverOption.quotas).
 export const UNLIMITED_QUOTA = Object.freeze({ maxMessageBytes: null, fanout: null, msgPerSec: null, bytesPerSec: null,
@@ -103,6 +112,15 @@ export class RemoteCore {
     // larger messages are skipped instead of sent. null: no limit beyond maxPayload.
     this.peerRxLimit = null;
     this.peerRxLimitSkipped = 0;
+    // Capabilities agreed in CID_REQ (CAPS bits); 0 for a client that did not ask.
+    this.caps = 0;
+    this._rxSkipNoticeAt = 0;
+    // Took its anonymous CID back with a resume key: logged in for Boho (it may encrypt), anonymous
+    // for everything else (see isAnonymous, isMember).
+    this.resumed = false;
+    this._resumeTried = false;
+    this.used = false;     // has signaled, subscribed or called
+    this.endReason = null; // why this side closed it, for the connection log (Manager.removeRemote)
 
     this.state;
     this.stateLog = null; // state history, kept only with serverOption.debug.showAuthInfo
@@ -111,6 +129,20 @@ export class RemoteCore {
   }
 
   static ssid = 1;
+
+  /**
+   * Neither logged in (Boho) nor signed in to an account: counted with its address's anonymous connections.
+   * A resumed anonymous connection is authorized for Boho only and stays anonymous, until it signs in to an
+   * account (uid) as any anonymous connection may.
+   */
+  get isAnonymous() {
+    return !this.uid && (!this.boho?.isAuthorized || this.resumed);
+  }
+
+  /** Logged in with a registered ID. A resumed anonymous connection is authorized for Boho only. */
+  get isMember() {
+    return this.boho?.isAuthorized === true && !this.resumed;
+  }
 
   /** CID retains (tag → message) for reading; an empty read-only Map while there are none. */
   get retain_signal() {
@@ -156,7 +188,7 @@ export class RemoteCore {
     if (msgType === IOMsg.PING || msgType === IOMsg.PONG) return
     let detail = ''
     try {
-      if ([IOMsg.SIGNAL, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.UNSUBSCRIBE].includes(msgType)) {
+      if ([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.UNSUBSCRIBE].includes(msgType)) {
         detail = decoder.decode(message.subarray(2, 2 + message[1]))
       } else if (msgType === IOMsg.SUBSCRIBE_REQ && message.byteLength >= 5) {
         detail = decoder.decode(message.subarray(5, 5 + message.readUInt16BE(3)))
@@ -172,7 +204,7 @@ export class RemoteCore {
       `${detail ? ' ' + detail : ''} ${message.byteLength}B`)
   }
 
-  // Switches to a server.quotas profile; tell: send it to the client (QUOTA: its maxMessageBytes).
+  // Switches to a server.quotas profile; tell: send it to the client (QUOTA: its message size, rates and retain limits).
   setQuota(name, tell) {
     this.quotaName = name ?? null;
     this.quota = quotaOf(this.manager, this.quotaName);
@@ -180,30 +212,47 @@ export class RemoteCore {
     // The CongSocket frame ceiling follows maxMessageBytes.
     this.refreshRxFrameLimit?.();
     if (tell) {
-      const packet = Buffer.alloc(5);
+      // u32 LE each, 0: unlimited, in QUOTA_FIELDS order. msgBurst: what the message bucket holds
+      // (one second of messages when the profile names none), so a client can pace itself; bytesBurst
+      // likewise for the byte bucket.
+      const quota = this.quota;
+      const told = {
+        ...quota,
+        msgBurst: quota.msgPerSec == null ? null : Math.max(quota.msgBurst ?? 0, quota.msgPerSec),
+        bytesBurst: quota.bytesPerSec == null ? null : Math.max(quota.bytesBurst ?? 0, quota.bytesPerSec),
+      };
+      const packet = Buffer.alloc(1 + QUOTA_FIELDS.length * 4);
       packet[0] = IOMsg.QUOTA;
-      packet.writeUInt32LE(this.quota.maxMessageBytes ?? 0, 1); // 0: unlimited
+      QUOTA_FIELDS.forEach((key, i) => {
+        const value = told[key];
+        packet.writeUInt32LE(Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), 0xFFFFFFFF) : 0, 1 + i * 4);
+      });
       this.send(packet);
     }
   }
 
-  // Quota msgPerSec / bytesPerSec: token buckets holding one second. A message larger than the
-  // byte bucket passes when the bucket is full and leaves a debt.
+  // Quota msgPerSec / bytesPerSec: token buckets holding one second, or msgBurst / bytesBurst when
+  // the profile names more. A message larger than the byte bucket passes when the bucket is full and
+  // leaves a debt.
   takeRateTokens(bytes) {
     const { msgPerSec, bytesPerSec } = this.quota;
     if (msgPerSec === null && bytesPerSec === null) return true;
     const now = performance.now();
+    // msgBurst: what the message bucket holds (default one second's worth), for a connection that is
+    // slow on average but sends a page's or a start-up's messages at once.
+    const msgBurst = Math.max(this.quota.msgBurst ?? 0, msgPerSec ?? 0);
+    const bytesBurst = Math.max(this.quota.bytesBurst ?? 0, bytesPerSec ?? 0);
     if (this._rateAt === null) {
-      this._msgTokens = msgPerSec ?? 0;
-      this._byteTokens = bytesPerSec ?? 0;
+      this._msgTokens = msgBurst;
+      this._byteTokens = bytesBurst;
     } else {
       const seconds = (now - this._rateAt) / 1000;
-      if (msgPerSec !== null) this._msgTokens = Math.min(msgPerSec, this._msgTokens + seconds * msgPerSec);
-      if (bytesPerSec !== null) this._byteTokens = Math.min(bytesPerSec, this._byteTokens + seconds * bytesPerSec);
+      if (msgPerSec !== null) this._msgTokens = Math.min(msgBurst, this._msgTokens + seconds * msgPerSec);
+      if (bytesPerSec !== null) this._byteTokens = Math.min(bytesBurst, this._byteTokens + seconds * bytesPerSec);
     }
     this._rateAt = now;
     if (msgPerSec !== null && this._msgTokens < 1) { this.rateLimitedBy = 'msgPerSec'; return false; }
-    if (bytesPerSec !== null && this._byteTokens < Math.min(bytes, bytesPerSec)) { this.rateLimitedBy = 'bytesPerSec'; return false; }
+    if (bytesPerSec !== null && this._byteTokens < Math.min(bytes, bytesBurst)) { this.rateLimitedBy = 'bytesPerSec'; return false; }
     if (msgPerSec !== null) this._msgTokens -= 1;
     if (bytesPerSec !== null) this._byteTokens -= bytes;
     return true;
@@ -227,7 +276,7 @@ export class RemoteCore {
     }
     // All the anonymous connections of one address together (connectionLimits msg/bytesPerAddressPerSec).
     const limitIp = this.socket?._limitIp;
-    if (limitIp !== undefined && !this.boho?.isAuthorized) {
+    if (limitIp !== undefined && this.isAnonymous) {
       const over = this.manager.addressLimiter?.takeRate(limitIp, rxBytes);
       if (over) {
         this.manager.counters.addressRateLimited++;
@@ -365,7 +414,16 @@ export class RemoteCore {
     if (this._closing || this.state === STATE.CLOSED) return;
 
     this.receiveMonitor() // rx-data, ping/pong and timeout check
-    if (!this.rxQuotaChecker(message)) return
+    if (!this.rxQuotaChecker(message)) {
+      // A dropped SIGNAL_REQ is still answered (6 bytes for one request). An encrypted one is not
+      // opened, so its sender waits for its timeout.
+      if (isBinary && message[0] === IOMsg.SIGNAL_REQ && message.byteLength >= 3) {
+        const maxMessageBytes = this.quota.maxMessageBytes
+        this.signalResult(message[1] | message[2] << 8,
+          maxMessageBytes !== null && message.byteLength > maxMessageBytes ? SIGNAL_CODE.TOO_BIG : SIGNAL_CODE.RATE_LIMITED)
+      }
+      return
+    }
 
     const logMessages = this.manager.server?.logMessages
     let msgType, decoded, encrypted = false
@@ -407,6 +465,17 @@ export class RemoteCore {
       }
       if (logMessages) this.logMessage(msgType, message, encrypted)
 
+      // Signals and subscriptions of an anonymous connection need a place among its address's
+      // anonymous connections (connectionLimits.maxAnonymousPerAddress). CID_REQ, calls and logins
+      // do not, so a connection that was refused can still log in.
+      if (ANONYMOUS_USE.has(msgType)) {
+        this.used = true;
+        if (!this._anonymousAdmitted && this.isAnonymous && !this.manager.admitAnonymous(this)) {
+          if (msgType === IOMsg.SUBSCRIBE_REQ && message.byteLength >= 3) this.response(message.readUInt16BE(1), 255)
+          return;
+        }
+      } else if (msgType === IOMsg.CALL) this.used = true;
+
       switch (msgType) {
         case IOMsg.PING:
           // Reply in the IOSignal protocol; browser JS cannot observe WS control PONG.
@@ -430,9 +499,18 @@ export class RemoteCore {
             const size = (message[1] | message[2] << 8 | message[3] << 16) + message[4] * 0x1000000
             if (size > 0) this.peerRxLimit = size
           }
+          // Optional second uint32 LE: the capabilities the client asks for. Answered with what this
+          // server has of them, before CID_RES; a shorter CID_REQ (an older client) gets no SERVER_CAPS.
+          if (message.byteLength >= 9) {
+            const asked = (message[5] | message[6] << 8 | message[7] << 16) + message[8] * 0x1000000
+            this.caps = (asked & serverCaps(this.manager.server?.capabilities, this.manager.anonymousCids)) >>> 0
+            this.send(Buffer.from([IOMsg.SERVER_CAPS, this.caps & 0xff, this.caps >>> 8 & 0xff, this.caps >>> 16 & 0xff, this.caps >>> 24]))
+          }
 
           if (!this.cid) {
-            const cid = this.manager.issueAnonymousCid()
+            // A one-byte CID_REQ is an old client. IOSignal Arduino up to 5.0.0 drops a CID of 11 characters
+            // (its check is len < 12 with the type byte) and never gets ready: it gets the short random CID.
+            const cid = this.manager.issueAnonymousCid(message.byteLength >= 5 ? this : null)
             if (!cid) {
               console.log('anonymous CID space exhausted')
               this.close()
@@ -451,11 +529,23 @@ export class RemoteCore {
           ))
 
           this.setState(STATE.CID_RES)
+          this.manager.connectionLogger?.ready(this, message.byteLength)
+          this.manager.anonymousCids?.sendKey(this)
           break;
 
         case IOMsg.ECHO:
           if( message.byteLength < 30) {      
             this.send(message, isBinary)
+          }
+          break;
+
+        case IOMsg.ENC_MODE:
+          // The client's encMode for what the server sends it. Only from inside an encrypted packet of a
+          // logged-in connection: an injected plain one must not turn encryption off. NO and AUTO only.
+          if (encrypted && this.boho.isAuthorized && message.byteLength >= 2 &&
+              (message[1] === ENC_MODE.NO || message[1] === ENC_MODE.AUTO) &&
+              !(message[1] === ENC_MODE.NO && this.security.requireEncryption)) {
+            this.encMode = message[1];
           }
           break;
 
@@ -474,8 +564,29 @@ export class RemoteCore {
             if (message.byteLength >= tagLen + 2) {
               let tag = message.subarray(2, 2 + tagLen)
               tag = decoder.decode(tag)
-              this.manager.sender(tag, this, message)
+              this.manager.sender(tag, this, message, tagLen)
             }
+          }
+          break;
+
+        // A SIGNAL with a message ID after the type byte; answered with what sender() did.
+        case IOMsg.SIGNAL_REQ:
+          if (!(this.caps & CAPS.SIGNAL_RESULT) || message.byteLength < 3) break;
+          {
+            const mid = message[1] | message[2] << 8
+            const tagLen = message.byteLength >= 5 ? message[3] : -1
+            if (tagLen < 0 || message.byteLength < tagLen + 5) {
+              this.signalResult(mid, SIGNAL_CODE.BAD_TAG)
+              break;
+            }
+            const signal = Buffer.allocUnsafe(message.byteLength - 2)
+            signal[0] = IOMsg.SIGNAL
+            signal.set(message.subarray(3), 1)
+            const tag = decoder.decode(signal.subarray(2, 2 + tagLen))
+            const result = this.manager.sender(tag, this, signal, tagLen)
+            if (this._closing) break; // membersOnly closed it
+            if (result?.[0] === 'ok') this.signalResult(mid, SIGNAL_CODE.OK, result[1])
+            else this.signalResult(mid, result?.[2] ?? SIGNAL_CODE.DENIED)
           }
           break;
 
@@ -536,8 +647,9 @@ export class RemoteCore {
               if (!req.target || !req.topic) return
               if (this.manager.server.serviceNames.has(req.target)) {
                 this.manager.server.emit(req.target, this, req)
-              } else {
-                // console.log('UnKnown Service call: ', req.target)
+              } else if (Number.isInteger(req.mid)) {
+                // No such service: answered at once, so the caller does not wait for its timeout.
+                this.response(req.mid, STATUS.NOT_FOUND, 'NOT_FOUND')
               }
             }
           } catch (e) {
@@ -562,6 +674,19 @@ export class RemoteCore {
 
         // client's auth requst
         case Boho.BohoMsg.AUTH_REQ:
+          // An ID starting with '?': a client taking its anonymous CID back (AnonymousCid). Never a
+          // registered ID, so it is not a failed login: answered at once and not counted, and the
+          // client asks for a new CID on this connection. One attempt per connection.
+          if (message.byteLength >= 2 && message[1] === RESUME_ID_MARK) {
+            const tried = this._resumeTried
+            this._resumeTried = true
+            const usable = !tried && !this.boho.isAuthorized &&
+              [STATE.SERVER_READY, STATE.AUTH_FAIL].includes(this.state) && this.checkAuthChallenge()
+            if (this._closing) return
+            if (usable && this.manager.anonymousCids?.tryResume(this, message)) this.setState(STATE.AUTH_RES)
+            else this.send(Buffer.from([Boho.BohoMsg.AUTH_FAIL]))
+            return
+          }
           // No login on this server: say so, or the client would wait in auth_req forever.
           if (!this.manager.authManager) {
             this.send(Buffer.from([Boho.BohoMsg.AUTH_FAIL]))
@@ -616,6 +741,12 @@ export class RemoteCore {
 
   }
 
+
+  // SIGNAL_RES: [type][mid u16 LE][code u8][count u16 LE]. count stops at 65535.
+  signalResult(mid, code, count = 0) {
+    const n = Math.min(count, 0xffff)
+    this.send_enc_mode(Buffer.from([IOMsg.SIGNAL_RES, mid & 0xff, mid >>> 8 & 0xff, code, n & 0xff, n >>> 8]))
+  }
 
   response(msgId, statusCode, body) {
     // console.log('response body', body)

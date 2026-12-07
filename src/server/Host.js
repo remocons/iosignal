@@ -320,7 +320,7 @@ export class Host extends EventEmitter {
 
   // The server's view of a sender; reused while nothing in it changes.
   static from(remote) {
-    const authorized = remote.boho?.isAuthorized === true
+    const authorized = remote.boho?.isAuthorized === true && !remote.resumed
     const f = remote._hostFrom
     if (f && f.cid === remote.cid && f.uid === remote.uid && f.role === remote.role &&
         f.nick === remote.nick && f.authorized === authorized) return f

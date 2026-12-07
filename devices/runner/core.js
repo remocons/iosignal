@@ -10,7 +10,7 @@
 import { formatState, parseState } from '../shared/state.js'
 import { applyCommand, applySpec } from '../shared/simulate.js'
 import { validateSchema } from '../shared/schema.js'
-import { formatName, formatUi, parseName } from '../shared/discovery.js'
+import { formatEvent, formatName, formatUi, parseName } from '../shared/discovery.js'
 
 export const FUNCTIONS = ['onReady', 'onCommand', 'onTick', 'onStop', 'onInput']
 // id.key: the key may contain dots, the ID may not, and an ID has at most 8 characters.
@@ -37,6 +37,9 @@ export function checkDefinition(definition) {
   if (definition.channel !== undefined && !/^#[\w-]{1,32}$/.test(definition.channel)) errors.push('channel must look like #lab')
   // A group's $ui must be the extended form (t=, p=1 or v=1): a plain button list on a channel is legacy2.
   if (definition.channel !== undefined && !definition.type && !definition.schema && !definition.view) errors.push('a group (channel) needs a type, a schema or a view')
+  if (definition.events !== undefined && typeof definition.events !== 'boolean') errors.push('events must be true or false')
+  if (definition.events && definition.channel !== undefined) errors.push('a group (channel) sends no events')
+  if (definition.events && !definition.type && !definition.schema && !definition.view) errors.push('events need a type, a schema or a view (e=1 is a key of the extended $ui)')
   if (definition.state !== undefined && typeof definition.state !== 'object') errors.push('state must be an object of key: value')
   if (definition.schema) {
     const checked = validateSchema(definition.schema)
@@ -50,9 +53,9 @@ export function checkDefinition(definition) {
 }
 
 /** What a device list may show of a definition: login IDs only, never keys. */
-export function describeDefinition({ name, type, ui, state, view, autostart, every, schema, auth, channel }) {
+export function describeDefinition({ name, type, ui, state, view, autostart, every, schema, auth, channel, events }) {
   const authId = Object.fromEntries(NETWORKS.map(network => [network, authFor(auth, network)?.split('.')[0] ?? null]))
-  return { name, type, ui, state, view, autostart, every, schema: schema ?? null, authId, channel: channel ?? null }
+  return { name, type, ui, state, view, autostart, every, schema: schema ?? null, authId, channel: channel ?? null, events: events === true }
 }
 
 /**
@@ -110,6 +113,7 @@ export function runDevice(definition, io, hooks = {}) {
   const recent = []
   let e2eKey = hooks.e2eKey ?? ''
   let stopped = false
+  let eventNumber = 0
   const { channel } = definition
   let state = { ...(definition.state ?? {}) }
   const deviceId = () => channel ?? io.cid
@@ -144,6 +148,19 @@ export function runDevice(definition, io, hooks = {}) {
       report()
     },
     signal: (signalTag, ...args) => send(signalTag, ...args),
+    // A momentary event on <cid>@event ("press=b1;n=17"), for a definition with events: true. The number goes up
+    // by one with every event sent and wraps after 255. False when it was not sent (not ready, or a bad name/value).
+    event(name, value = '') {
+      if (!definition.events || channel || io.getStateName() !== 'ready') return false
+      const text = formatEvent({ name, value, n: eventNumber })
+      if (!text) {
+        log('warn', 'event: bad name or value', name)
+        return false
+      }
+      eventNumber = (eventNumber + 1) & 255
+      send('@event', text)
+      return true
+    },
     // Binary data encrypted end to end with key (Boho encrypt_e2e); only a receiver with the key opens it.
     signalE2E(signalTag, data, key) {
       if (io.getStateName() !== 'ready' || !key) return false
@@ -197,13 +214,13 @@ export function runDevice(definition, io, hooks = {}) {
   })
   io.on('ready', () => {
     io.iam('virtual-device') // the name monitors show for this connection
-    const { type, ui, schema, view } = definition
+    const { type, ui, schema, view, events } = definition
     // $name is "name:category", $ui the buttons or t=…;p=1;v=1;b=…. The screen and the picture nest, so they go
     // on tags of their own, sent first so that p=1 and v=1 point at values already kept on the broker.
     if (schema) send(tag('panel'), JSON.stringify(schema))
     if (view) send(tag('view'), JSON.stringify(view))
     send(tag('name'), formatName(parseName(definition.name)))
-    send(tag('ui'), formatUi({ type, ui, panel: Boolean(schema), view: Boolean(view), broker: uiBroker(brokerUrl()) }))
+    send(tag('ui'), formatUi({ type, ui, panel: Boolean(schema), view: Boolean(view), event: Boolean(events), broker: uiBroker(brokerUrl()) }))
     // The shared state of a group is left alone on boot: a new member must not reset it.
     if (!channel) send(tag('state'), formatState(state))
     send('#notify', deviceId())

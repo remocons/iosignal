@@ -519,7 +519,7 @@ for (const [format, api] of variants) {
     receiver.subscribe(sender.cid + valid);
     await receiver.call('reply', 'echo', 'subscribed');
     assert.deepEqual(manager.sender(oversized, remote, api.getSignalPack(oversized)),
-      ['err', 'CID-prefixed tag exceeds 255 UTF-8 bytes']);
+      ['err', 'CID-prefixed tag exceeds 255 UTF-8 bytes', 6]);
     assert.equal(manager.getNewSignalTagMessage(api.getSignalPack('@'), '가'.repeat(86)), null);
     const received = event(receiver, 'message', t.signal);
     sender.signal(valid, 'valid');
@@ -539,9 +539,59 @@ for (const [format, api] of variants) {
     });
     await assert.rejects(io.call('denied', 'echo'), error => {
       assert.equal(error.body, 'NO_PERMISSION.');
+      assert.equal(error.status, api.STATUS.DENIED);
+      return true;
+    });
+    await assert.rejects(io.call('reply', 'missing'), error => error.status === api.STATUS.NOT_FOUND);
+  });
+
+  test(`${format}: a call to a service the server does not have is answered at once`, { timeout: 10000 }, async t => {
+    const { connect } = await fixture(t, api);
+    const io = await connect();
+    const started = performance.now();
+    await assert.rejects(io.call('no-such-service', 'echo'), error => {
+      assert.equal(error.ok, false);
+      assert.equal(error.status, api.STATUS.NOT_FOUND);
+      assert.equal(error.body, 'NOT_FOUND');
+      return true;
+    });
+    assert.ok(performance.now() - started < 1000, 'answered before the call timeout');
+  });
+
+  test(`${format}: a call that gets no answer rejects with an Error whose code is TIMEOUT`, { timeout: 10000 }, async t => {
+    const { server, connect } = await fixture(t, api);
+    server.attach('silent', { commands: ['wait'], checkPermission: () => true, wait() {} });
+    const io = await connect();
+    io.promiseTimeOut = 100;
+    await assert.rejects(io.call('silent', 'wait'), error => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'timeout');
+      assert.equal(error.code, 'TIMEOUT');
       return true;
     });
   });
+
+  for (const tcp of [false, true]) {
+    test(`${format}: ${tcp ? 'TCP' : 'WS'} signal() tells whether it was handed to the connection`, { timeout: 10000 }, async t => {
+      const { client, url } = await fixture(t, api, false, tcp);
+      const io = client();
+      const texts = [];
+      io.on('text_message', text => texts.push(text));
+      assert.equal(io.signal('room', 'before open'), false);
+      const ready = event(io, 'ready', t.signal);
+      io.open(url);
+      await ready;
+      assert.equal(io.signal('room', 'ready'), true);
+      assert.equal(io.publish('room', 'ready'), true);
+      assert.equal((await io.call('reply', 'echo', 'flush')).ok, true);
+      // The server's SERVER_READY byte is not a text message.
+      assert.deepEqual(texts, []);
+      io.stop();
+      assert.equal(io.signal('room', 'stopped'), false);
+      io.destroy();
+      assert.equal(io.signal('room', 'destroyed'), false);
+    });
+  }
 
   test(`${format}: two-client publish/subscribe, payloads and unsubscribe`, { timeout: 10000 }, async t => {
     const { connect } = await fixture(t, api);
@@ -1547,7 +1597,7 @@ for (const [format, api] of variants) {
     // Quota counters are added only when something was limited since the previous line.
     server.manager.counters.rateLimited += 3;
     server.manager.counters.quotaNotices += 1;
-    assert.match(metrics.summaryLine(2000), / \| limited rate 3 addr 0 deliv 0 subs 0 fanout 0 oversize 0 notices 1$/);
+    assert.match(metrics.summaryLine(2000), / \| limited rate 3 addr 0 deliv 0 subs 0 fanout 0 oversize 0 notices 1 retain 0 anon 0$/);
     assert.doesNotMatch(metrics.summaryLine(3000), /limited/);
     // The sudo views still work: state names, and mode 4 no longer throws.
     assert.match(metrics.getRemotes()[0], /^#\d+:\S+\([a-z_]+\)$/);
@@ -1954,9 +2004,10 @@ for (const [format, api] of variants) {
       const subscriber = await connect(), publisher = await connect();
       const remote = server.manager.cid2remote.get(publisher.cid);
       assert.deepEqual([remote.role, remote.quotaName, remote.quota], ['anonymous', 'tiny', server.quotas.tiny]);
-      assert.deepEqual(server.quotas.tiny, { maxMessageBytes: 2000, fanout: null, msgPerSec: null, bytesPerSec: null, maxConnections: null, maxSubscriptions: null, deliveriesPerSec: null });
+      assert.deepEqual(server.quotas.tiny, { maxMessageBytes: 2000, fanout: null, msgPerSec: null, bytesPerSec: null, maxConnections: null, maxSubscriptions: null, deliveriesPerSec: null,
+        msgBurst: null, bytesBurst: null, maxBufferedBytes: null, retainSize: null, retainTags: null, retainBytes: null, retainAccountBytes: null });
       // QUOTA is sent before CID_RES, so the client knows its limit once ready.
-      assert.deepEqual(publisher.quota, { maxMessageBytes: 2000 });
+      assert.deepEqual(publisher.quota, { maxMessageBytes: 2000, msgPerSec: null, msgBurst: null, bytesPerSec: null, retainSize: null, retainTags: null, retainBytes: null, bytesBurst: null });
       if (tcp) assert.equal(remote.congRx.maxFrameSize, 2000);
 
       subscriber.subscribe('room,barrier');
@@ -1992,7 +2043,7 @@ for (const [format, api] of variants) {
       const remote = server.manager.cid2remote.get('q1-client');
       const [role, quotaName, maxMessageBytes] = expected;
       assert.deepEqual([remote.role, remote.quotaName, remote.quota], [role, quotaName, quotaName === null ? { maxMessageBytes: null, fanout: null, msgPerSec: null, bytesPerSec: null, maxConnections: null, maxSubscriptions: null, deliveriesPerSec: null } : server.quotas[quotaName]]);
-      assert.deepEqual(io.quota, { maxMessageBytes });
+      assert.deepEqual(io.quota, { maxMessageBytes, msgPerSec: null, msgBurst: null, bytesPerSec: null, retainSize: null, retainTags: null, retainBytes: null, bytesBurst: null });
     });
   }
 
@@ -2022,7 +2073,8 @@ for (const [format, api] of variants) {
     }
     const publisher = await connect();
     const before = server.stats().counters;
-    assert.deepEqual(publisher.signal('room', 'hi') ?? null, null);
+    // true: handed to the connection. It says nothing of the subscribers the fanout left out.
+    assert.equal(publisher.signal('room', 'hi'), true);
     await publisher.call('reply', 'echo', 'published');
     const after = server.stats().counters;
     assert.deepEqual([after.deliveryAttempts - before.deliveryAttempts, after.quotaExcluded - before.quotaExcluded], [2, 1]);
@@ -2174,7 +2226,7 @@ for (const [format, api] of variants) {
   test(`${format}: a server without options limits nothing (quotas, retain, per-address, delivery policy)`, { timeout: 10000 }, async t => {
     const { server, connect } = await fixture(t, api, false, false);
     const subscriber = await connect(), publisher = await connect();
-    assert.deepEqual([publisher.quota, server.manager.cid2remote.get(publisher.cid).quotaName], [{ maxMessageBytes: null }, null]);
+    assert.deepEqual([publisher.quota, server.manager.cid2remote.get(publisher.cid).quotaName], [{ maxMessageBytes: null, msgPerSec: null, msgBurst: null, bytesPerSec: null, retainSize: null, retainTags: null, retainBytes: null, bytesBurst: null }, null]);
     subscriber.subscribe('room');
     await subscriber.call('reply', 'echo', 'subscribed');
     let received = 0;
@@ -2227,7 +2279,7 @@ for (const [format, api] of variants) {
       // An Arduino sends CID_REQ followed by its RX buffer size (uint32 little endian).
       const small = client();
       const send = small.send.bind(small);
-      small.send = data => send(data.length === 1 && data[0] === api.IOMsg.CID_REQ
+      small.send = data => send(data[0] === api.IOMsg.CID_REQ
         ? Buffer.from([api.IOMsg.CID_REQ, 160, 0, 0, 0]) : data);
       const ready = event(small, 'ready', t.signal);
       small.open(url);
@@ -2338,4 +2390,217 @@ for (const [format, api] of variants) {
       await assert.rejects(waiting, { code: 'CONNECTION_CLOSED' });
     }
   });
+}
+
+// Capabilities (CID_REQ caps / SERVER_CAPS) and what rides on them: deliver(), io.from, 'rx_skipped'.
+const codeOf = promise => promise.then(value => assert.fail(`resolved with ${value}`), error => error.code);
+
+for (const [format, api] of variants) {
+  for (const tcp of [false, true]) {
+    const kind = tcp ? 'TCP' : 'WS';
+
+    test(`${format}: ${kind} capabilities are agreed in CID_REQ, and only when asked`, { timeout: 10000 }, async t => {
+      const { server, client, connect, url } = await fixture(t, api, false, tcp);
+      const io = await connect();
+      const all = api.CAPS.SIGNAL_RESULT | api.CAPS.SENDER | api.CAPS.RX_SKIP_NOTICE;
+      assert.deepEqual([io.caps, server.manager.cid2remote.get(io.cid).caps], [all, all]);
+      assert.deepEqual([io.can('SIGNAL_RESULT'), io.can('SENDER'), io.can('RX_SKIP_NOTICE'), io.can('RESUME'), io.can('NOPE')],
+        [true, true, true, false, false]);
+
+      // A client that asks for nothing sends the one-byte CID_REQ of older clients and gets no SERVER_CAPS.
+      const old = client();
+      old.wantCaps = 0;
+      const seen = [];
+      old.on('socket_data', data => seen.push(data[0]));
+      const sent = [];
+      const send = old.send.bind(old);
+      old.send = data => { sent.push(Buffer.from(data)); return send(data); };
+      const ready = event(old, 'ready', t.signal);
+      old.open(url);
+      await ready;
+      assert.deepEqual(sent.find(data => data[0] === api.IOMsg.CID_REQ), Buffer.from([api.IOMsg.CID_REQ]));
+      assert.deepEqual([old.caps, server.manager.cid2remote.get(old.cid).caps], [0, 0]);
+      assert.ok(!seen.includes(api.IOMsg.SERVER_CAPS));
+      assert.equal(await codeOf(old.deliver(io.cid + '@x', 1)), 'UNSUPPORTED');
+
+      // Asking for one only.
+      const one = client();
+      one.wantCaps = api.CAPS.SENDER;
+      const oneReady = event(one, 'ready', t.signal);
+      one.open(url);
+      await oneReady;
+      assert.deepEqual([one.caps, server.manager.cid2remote.get(one.cid).caps], [api.CAPS.SENDER, api.CAPS.SENDER]);
+
+      // caps is of one connection.
+      io.close();
+      assert.equal(io.caps, 0);
+    });
+
+    test(`${format}: ${kind} a server offers only the capabilities it has`, { timeout: 10000 }, async t => {
+      const { connect } = await fixture(t, api, false, tcp, {}, { capabilities: { signalResult: false, rxSkipNotice: false } });
+      const io = await connect();
+      assert.equal(io.caps, api.CAPS.SENDER);
+      assert.equal(await codeOf(io.deliver('room', 'x')), 'UNSUPPORTED');
+      assert.throws(() => new api.Server({ port: 0, capabilities: { sender: 1 } }), /capabilities.sender must be a boolean/);
+      assert.throws(() => new api.Server({ port: 0, capabilities: { nope: true } }), /unknown option capabilities.nope/);
+    });
+
+    test(`${format}: ${kind} a message ID still waiting for its answer is not used again`, { timeout: 10000 }, async t => {
+      const { connect } = await fixture(t, api, false, tcp);
+      const a = await connect();
+      const b = await connect();
+      // IDs 65535, 0 and 1 wait for an answer: the next request skips them.
+      const waiting = [65535, 0, 1].map(mid => a.setMsgPromise(mid));
+      a.mid = 65534;
+      assert.equal(await a.deliver(b.cid + '@x', 1), 1);
+      assert.equal(a.mid, 2);
+      assert.deepEqual([...a.promiseMap.keys()], [65535, 0, 1]);
+      // All IDs waiting: BUSY at once, nothing is sent and nothing pending is replaced.
+      const entry = a.promiseMap.get(0);
+      for (let mid = 2; mid < 65535; mid++) a.promiseMap.set(mid, [() => {}, () => {}, undefined]);
+      let sent = 0;
+      const send = a.send.bind(a);
+      a.send = data => { sent++; return send(data); };
+      assert.equal(await codeOf(a.deliver(b.cid + '@x', 1)), 'BUSY');
+      assert.equal(await codeOf(a.call('none', 'topic')), 'BUSY');
+      assert.deepEqual([sent, a.promiseMap.size, a.promiseMap.get(0)], [0, 65536, entry]);
+      // One free ID is found.
+      a.promiseMap.delete(777);
+      assert.equal(await a.deliver(b.cid + '@x', 1), 1);
+      assert.equal(a.mid, 777);
+      const closed = waiting.map(codeOf);
+      a.close();
+      assert.deepEqual(await Promise.all(closed), Array(3).fill('CONNECTION_CLOSED'));
+    });
+
+    test(`${format}: ${kind} deliver() resolves with the count or rejects with the server's reason`, { timeout: 10000 }, async t => {
+      const { client, connect, url } = await fixture(t, api, false, tcp);
+      const a = await connect();
+      const b = await connect();
+      const c = await connect();
+
+      // Direct: 1 when the CID is online, NO_TARGET when not.
+      const got = event(b, '@ask', t.signal);
+      assert.equal(await a.deliver(b.cid + '@ask', 'hello', 2), 1);
+      assert.deepEqual(await got, ['@ask', 'hello', 2]);
+      assert.equal(await codeOf(a.deliver('?nobody@ask', 'hello')), 'NO_TARGET');
+
+      // A channel: the subscribers reached, NO_SUBSCRIBER without one.
+      assert.equal(await codeOf(a.deliver('room', 'x')), 'NO_SUBSCRIBER');
+      b.listen('room', () => {});
+      c.listen('room', () => {});
+      await b.call('reply', 'echo', 1);
+      await c.call('reply', 'echo', 1);
+      assert.equal(await a.deliver('room', 'x'), 2);
+      // An empty payload and one's own CID publication.
+      assert.equal(await a.deliver('room'), 2);
+      b.listen(a.cid + '@pub', () => {});
+      await b.call('reply', 'echo', 1);
+      assert.equal(await a.deliver('@pub', { n: 1 }), 1);
+
+      // A reserved tag.
+      assert.equal(await codeOf(a.deliver('$own', 'x')), 'DENIED');
+      assert.throws(() => a.deliver(5), /tag should be string/);
+
+      // Larger than the receiver's limit: TOO_BIG for a direct message, not counted for a channel.
+      const small = client();
+      const send = small.send.bind(small);
+      small.send = data => send(data[0] === api.IOMsg.CID_REQ ? Buffer.from([api.IOMsg.CID_REQ, 160, 0, 0, 0]) : data);
+      const ready = event(small, 'ready', t.signal);
+      small.open(url);
+      await ready;
+      small.listen('room', () => {});
+      await small.call('reply', 'echo', 1);
+      assert.equal(await codeOf(a.deliver(small.cid + '@ask', 'x'.repeat(400))), 'TOO_BIG');
+      assert.equal(await a.deliver(small.cid + '@ask', 'fits'), 1);
+      assert.equal(await a.deliver('room', 'x'.repeat(400)), 2);
+      assert.equal(await a.deliver('room', 'fits'), 3);
+
+      // Not connected: rejected here; closed before the answer: rejected by close().
+      const pending = codeOf(a.deliver(b.cid + '@ask', 'late'));
+      a.close();
+      assert.equal(await pending, 'CONNECTION_CLOSED');
+      assert.equal(await codeOf(a.deliver(b.cid + '@ask', 'late')), 'CONNECTION_CLOSED');
+    });
+
+    test(`${format}: ${kind} a dropped SIGNAL_REQ is answered RATE_LIMITED`, { timeout: 10000 }, async t => {
+      const { connect } = await fixture(t, api, false, tcp, {}, { quotas: { slow: { msgPerSec: 5 } }, anonymousQuota: 'slow' });
+      const a = await connect();
+      const results = await Promise.all(Array.from({ length: 12 }, () => a.deliver('room', 'x').then(() => 'OK', error => error.code)));
+      assert.ok(results.includes('NO_SUBSCRIBER'), results.join());
+      assert.ok(results.includes('RATE_LIMITED'), results.join());
+      assert.ok(results.every(code => code === 'NO_SUBSCRIBER' || code === 'RATE_LIMITED'), results.join());
+    });
+
+    test(`${format}: ${kind} a direct message names its sender in io.from`, { timeout: 10000 }, async t => {
+      const { client, connect, url } = await fixture(t, api, false, tcp);
+      const asker = await connect();
+      const answerer = await connect();
+      const during = [];
+      answerer.listen('@ask', (tag, question) => {
+        during.push(answerer.from);
+        answerer.signal(answerer.from + '@answer', question + '!');
+      });
+      answerer.on('@', () => during.push(answerer.from));
+      const answer = event(asker, '@answer', t.signal);
+      asker.signal(answerer.cid + '@ask', 'why');
+      assert.deepEqual(await answer, ['@answer', 'why!']);
+      assert.deepEqual(during, [asker.cid, asker.cid]);
+      assert.deepEqual([answerer.from, asker.from], [null, null]);
+
+      // A receiver that did not ask gets the plain SIGNAL: the same arguments, no sender.
+      const plain = client();
+      plain.wantCaps = 0;
+      const ready = event(plain, 'ready', t.signal);
+      plain.open(url);
+      await ready;
+      const seen = [];
+      plain.on('socket_data', data => seen.push(data[0]));
+      const received = new Promise(resolve => plain.listen('@ask', (...args) => resolve([plain.from, ...args])));
+      asker.signal(plain.cid + '@ask', 'why');
+      assert.deepEqual(await received, [null, '@ask', 'why']);
+      assert.ok(seen.includes(api.IOMsg.SIGNAL) && !seen.includes(api.IOMsg.SIGNAL_FROM));
+
+      // A channel message has no sender.
+      const room = new Promise(resolve => answerer.listen('room', () => resolve(answerer.from)));
+      await answerer.call('reply', 'echo', 1);
+      asker.signal('room', 'x');
+      assert.equal(await room, null);
+    });
+
+    test(`${format}: ${kind} deliver() and io.from work on a logged-in (encrypted) connection`, { timeout: 10000 }, async t => {
+      const { connect } = await fixture(t, api, true, tcp, {}, { duplicateLogin: 'keepOld' });
+      const a = await connect(['tester', 'fixture-key']);
+      assert.equal(a.caps, api.CAPS.SIGNAL_RESULT | api.CAPS.SENDER | api.CAPS.RX_SKIP_NOTICE);
+      const self = new Promise(resolve => a.listen('@note', (tag, text) => resolve([a.from, text])));
+      assert.equal(await a.deliver(a.cid + '@note', 'to myself'), 1);
+      assert.deepEqual(await self, [a.cid, 'to myself']);
+      assert.equal(await codeOf(a.deliver('nobody@note', 'x')), 'NO_TARGET');
+    });
+
+    test(`${format}: ${kind} a client that asked is told a message was over its receive limit`, { timeout: 10000 }, async t => {
+      const { server, client, connect, url } = await fixture(t, api, false, tcp);
+      const small = client();
+      const send = small.send.bind(small);
+      small.send = data => send(data[0] === api.IOMsg.CID_REQ
+        ? Buffer.from([api.IOMsg.CID_REQ, 160, 0, 0, 0, api.CAPS.RX_SKIP_NOTICE, 0, 0, 0]) : data);
+      const ready = event(small, 'ready', t.signal);
+      small.open(url);
+      await ready;
+      assert.equal(small.caps, api.CAPS.RX_SKIP_NOTICE);
+      const publisher = await connect();
+      small.subscribe('room');
+      await small.call('reply', 'echo', 'subscribed');
+      const sizes = [];
+      small.on('rx_skipped', size => sizes.push(size));
+      const received = event(small, 'message', t.signal);
+      publisher.signal('room', 'x'.repeat(400));
+      publisher.signal('room', 'x'.repeat(500)); // within 10 s of the first: not told again
+      publisher.signal('room', 'fits');
+      assert.deepEqual(await received, ['room', 'fits']);
+      assert.equal(sizes.length, 1);
+      assert.ok(sizes[0] > 400 && sizes[0] < 420, String(sizes[0]));
+      assert.equal(server.manager.cid2remote.get(small.cid).peerRxLimitSkipped, 2);
+    });
+  }
 }

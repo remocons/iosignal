@@ -128,3 +128,45 @@ test('the runner names no private repository or path', () => {
   const pattern = new RegExp(['_iosig' + 'nal', 'agent-' + 'work', 'remocon' + '_kr', 'mon_' + 'remocon', '/Us' + 'ers/'].join('|'));
   for (const file of fs.readdirSync(runnerDir)) assert.doesNotMatch(fs.readFileSync(path.join(runnerDir, file), 'utf8'), pattern, file);
 });
+
+test('events: true announces e=1 and device.event() numbers each event, wrapping after 255', async t => {
+  const http = createServer();
+  const server = new api.Server({ httpServer: http });
+  http.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('ready', resolve));
+  const url = `ws://127.0.0.1:${http.address().port}`;
+  assert.deepEqual(checkDefinition({ name: 'a', type: 'switch2.1', events: true }), []);
+  assert.match(checkDefinition({ name: 'a', ui: 'on,off', events: true }).join(), /events need/);
+  assert.match(checkDefinition({ name: 'a', type: 'switch2.1', channel: '#lab', events: true }).join(), /group/);
+  assert.match(checkDefinition({ name: 'a', type: 'switch2.1', events: 1 }).join(), /events must be/);
+  assert.equal(describeDefinition({ name: 'a', type: 'switch2.1', events: true }).events, true);
+
+  const io = new api.IO(url);
+  const running = runDevice({ name: '버튼', type: 'switch2.1', state: { s1: '0', s2: '0' }, events: true }, io);
+  const quietIo = new api.IO(url);
+  const quiet = runDevice({ name: '조명', type: 'light.1', state: { on: '0' } }, quietIo);
+  const app = new api.IO(url);
+  const events = [];
+  const scanner = new DeviceScanner(app, { events: true, onEvent: (device, event) => events.push(`${event.name}=${event.value};${event.n};${event.missed}`) });
+  t.after(async () => {
+    scanner.dispose(); app.destroy();
+    await running.stop(); await quiet.stop();
+    await new Promise(resolve => server.close(resolve)); http.close();
+  });
+  assert.equal(running.device.event('press', 'b1'), false, 'not sent before ready');
+  assert.ok(await until(() => scanner.list().length === 2 && app.channels.has(io.cid + '@event')));
+  const device = scanner.devices.get(io.cid);
+  assert.equal(device.uiText, 't=switch2.1;e=1');
+  assert.equal(scanner.devices.get(quietIo.cid).uiText, 't=light.1');
+  await wait(30);
+
+  assert.equal(running.device.event('press', 'b1'), true);
+  assert.equal(running.device.event('motion'), true);
+  assert.equal(running.device.event('Bad', 'x'), false, 'a bad name is not sent and takes no number');
+  assert.equal(quiet.device.event('press'), false, 'a definition without events sends none');
+  for (let i = 2; i < 257; i++) running.device.event('tick', i);
+  assert.ok(await until(() => events.length === 257));
+  assert.deepEqual(events.slice(0, 3), ['press=b1;0;0', 'motion=;1;0', 'tick=2;2;0']);
+  assert.deepEqual(events.slice(-2), ['tick=255;255;0', 'tick=256;0;0']);
+  assert.equal(device.state, 's1=0;s2=0');
+});

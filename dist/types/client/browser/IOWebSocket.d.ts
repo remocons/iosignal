@@ -98,8 +98,9 @@ export default class IO extends IOCore {
     /**
      * Sends data over the WebSocket. Data is dropped while the socket is not open.
      * @param {BufferSource} data - The data to send.
+     * @returns {boolean} true when the data was handed to the open socket.
      */
-    socket_send(data: BufferSource): void;
+    socket_send(data: BufferSource): boolean;
 }
 export type MBP = typeof import("meta-buffer-pack").default;
 export type Buffer = import("boho").Buffer;

@@ -57,6 +57,7 @@ cardStyle.replaceSync(`
   /* The whole CID; it breaks only when it is longer than the space beside the name. */
   header > code { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; text-align: right; }
   details { color: var(--_muted); font-size: 12px; }
+  .event { margin: 0; color: var(--_muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .where { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; color: var(--_muted); font-size: 12px; }
   .broker { min-width: 0; overflow-wrap: anywhere; }
   .broker code { color: var(--_text); }
@@ -83,6 +84,7 @@ class DeviceCard extends HTMLElement {
         </span></div>
       <vdevice-view hidden></vdevice-view>
       <io-controls></io-controls>
+      <p class="event" id="event" hidden></p>
       <details><summary>장치 정보</summary><dl><dt>ID</dt><dd id="cid"></dd><dt>화면</dt><dd id="source"></dd><dt>상태</dt><dd id="state"></dd></dl></details></article>`
     for (const button of this.shadowRoot.querySelectorAll('[data-network]')) {
       button.onclick = () => {
@@ -266,6 +268,11 @@ class DeviceCard extends HTMLElement {
     root.querySelector('header > code').textContent = device.id
     root.querySelector('#cid').textContent = device.id
     root.querySelector('#state').textContent = device.state
+    // The last momentary event (<cid>@event), one line: "press=b1 · #17".
+    const eventLine = root.querySelector('#event')
+    const event = device.hasEvent ? device.event : null
+    eventLine.hidden = !event
+    if (event) eventLine.textContent = `사건 ${event.value === '' ? event.name : `${event.name}=${event.value}`}${event.n == null ? '' : ` · #${event.n}`}`
 
     const signature = [device.type, device.ui, JSON.stringify(device.schema)].join('|')
     if (signature !== this.signature) {
@@ -372,7 +379,7 @@ class Devices extends HTMLElement {
     io.on('error', () => {})
     io.on('change', () => this.render())
     io.on('ready', () => io.iam('device-panel')) // the name monitors show for this connection
-    this.links.set(network, { io, url, scanner: new DeviceScanner(io, { id: `panel-${network}`, network, views: true, onChange: () => this.schedule() }) })
+    this.links.set(network, { io, url, scanner: new DeviceScanner(io, { id: `panel-${network}`, network, views: true, events: true, onChange: () => this.schedule() }) })
   }
 
   removeLink(network) {

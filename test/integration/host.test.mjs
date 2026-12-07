@@ -252,7 +252,7 @@ for (const [format, api] of variants) {
     // OBJECT payload that is not JSON.
     const remote = server.manager.cid2remote.get(io.cid);
     const bad = Buffer.from([api.IOMsg.SIGNAL, 4, ...Buffer.from('g#in'), api.PAYLOAD_TYPE.OBJECT, ...Buffer.from('{no')]);
-    assert.deepEqual(server.manager.sender('g#in', remote, bad), ['err', 'Not accepted by the host']);
+    assert.deepEqual(server.manager.sender('g#in', remote, bad), ['err', 'Not accepted by the host', 5]);
     assert.equal(count, 0);
     assert.equal(server.stats().counters.hostRejected, 2);
   });

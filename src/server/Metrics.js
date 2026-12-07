@@ -27,7 +27,7 @@ export class Metrics {
     const manager = this.manager
     let authenticated = 0, websocket = 0
     for (const remote of manager.remotes) {
-      if (remote.boho.isAuthorized) authenticated++
+      if (remote.boho.isAuthorized && !remote.resumed) authenticated++
       if (remote.socketType === 'websocket') websocket++
     }
     const total = manager.remotes.size
@@ -139,7 +139,7 @@ export class Metrics {
           nick: remote.nick,
           ssid: remote.ssid,
           isSecure: remote.TLS,
-          isAuth: remote.boho.isAuthorized,
+          isAuth: remote.boho.isAuthorized && !remote.resumed,
           encMode: ENC_MODE[remote.encMode]
         }
       } else if (mode == 4) {
@@ -163,7 +163,8 @@ export class Metrics {
 // ' | limited rate 3 addr 0 deliv 12 subs 0 fanout 0 oversize 0 notices 2' when any of them grew since the
 // previous logStats line, else ''. The first line counts from the start.
 const LIMITED = [['rate', 'rateLimited'], ['addr', 'addressRateLimited'], ['deliv', 'deliveriesLimited'],
-  ['subs', 'subscriptionsRejected'], ['fanout', 'quotaExcluded'], ['oversize', 'oversizeRejected'], ['notices', 'quotaNotices']]
+  ['subs', 'subscriptionsRejected'], ['fanout', 'quotaExcluded'], ['oversize', 'oversizeRejected'], ['notices', 'quotaNotices'],
+  ['retain', 'retainRefused'], ['anon', 'anonymousRefused']]
 export function limitedText(counters, previous) {
   const grown = LIMITED.map(([label, key]) => [label, (counters[key] ?? 0) - (previous?.[key] ?? 0)])
   return grown.some(([, n]) => n > 0) ? ' | limited ' + grown.map(([label, n]) => `${label} ${n}`).join(' ') : ''

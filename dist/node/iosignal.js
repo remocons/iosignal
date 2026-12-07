@@ -1,26 +1,27 @@
 import require$$0$2, { Transform } from 'stream';
 import net, { isIPv4 } from 'net';
 import require$$0$3 from 'events';
-import require$$1$1 from 'https';
+import require$$1$2 from 'https';
 import http from 'http';
-import require$$4 from 'tls';
-import require$$1 from 'crypto';
-import require$$7 from 'url';
+import require$$4 from 'querystring';
+import require$$5 from 'tls';
+import require$$1$1 from 'crypto';
+import require$$8 from 'url';
 import require$$0 from 'zlib';
+import require$$1 from 'util';
 import require$$0$1 from 'buffer';
-import require$$2 from 'util';
 import { performance as performance$1, monitorEventLoopDelay } from 'node:perf_hooks';
 import { isIPv4 as isIPv4$1, isIP } from 'node:net';
+import { randomBytes, createHmac, timingSafeEqual, createHash } from 'node:crypto';
 import { networkInterfaces } from 'os';
 import fs, { readFileSync as readFileSync$1 } from 'fs';
 import { memoryUsage } from 'process';
 import { readFile } from 'node:fs/promises';
-import { timingSafeEqual, createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { totalmem } from 'node:os';
 import path from 'path';
 
-var version$1 = "10.4.0";
+var version$1 = "10.17.0";
 var pkg = {
 	version: version$1};
 
@@ -512,6 +513,12 @@ for (let c in PAYLOAD_TYPE) { PAYLOAD_TYPE[PAYLOAD_TYPE[c]] = c; }
 
 
 /**
+ * Order of the u32 values in a QUOTA message (after the type byte). Only ever append: a client reads
+ * the fields it knows and an older client the first one.
+ */
+const QUOTA_FIELDS = Object.freeze(['maxMessageBytes', 'msgPerSec', 'msgBurst', 'bytesPerSec', 'retainSize', 'retainTags', 'retainBytes', 'bytesBurst']);
+
+/**
  * @typedef {object} IOMsg
  * @property {number} SERVER_READY
  * @property {number} CID_REQ
@@ -531,6 +538,10 @@ for (let c in PAYLOAD_TYPE) { PAYLOAD_TYPE[PAYLOAD_TYPE[c]] = c; }
  * @property {number} SUBSCRIBE_REQ
  * @property {number} UNSUBSCRIBE
  * @property {number} SERVER_SIGNAL
+ * @property {number} SERVER_CAPS
+ * @property {number} RX_SKIPPED
+ * @property {number} SIGNAL_FROM
+ * @property {number} SIGNAL_RES
  * @property {number} IAM
  * @property {number} IAM_RES
  * @property {number} SET
@@ -569,7 +580,23 @@ let IOMsg = {
   // 0xC3: QUOTA_LEVEL before 9.0. Not reused: older clients would read QUOTA as a quota level.
   AUTH_CLEAR: 0xC4,
   SERVER_REDIRECT: 0xC5,
-  QUOTA: 0xC6, // u32 LE maxMessageBytes of the connection (0: unlimited)
+  QUOTA: 0xC6, // u32 LE values of the connection's quota, 0: unlimited. QUOTA_FIELDS gives their order: maxMessageBytes,
+  // then (10.9.0) the rates and retain limits, then bytesBurst. A reader takes as many as came; older ones read the first only.
+  // Client -> server, one byte ENC_MODE (NO or AUTO): how the server sends to this connection. Taken only
+  // encrypted from a logged-in client, so a plain packet cannot turn encryption off; ignored with
+  // security.requireEncryption. A client with encMode NO sends it after login (2026-12-03).
+  ENC_MODE: 0xC7,
+  // Capabilities (10.15.0). A client asks in CID_REQ: [CID_REQ][rxLimit u32 LE][caps u32 LE]. The server
+  // answers [SERVER_CAPS][caps u32 LE] (what both sides have, see CAPS) before CID_RES, and only to a
+  // CID_REQ of 9 bytes or more: an older client never sees it, and an older server never sends it.
+  SERVER_CAPS: 0xC8,
+  // Server -> client with CAPS.RX_SKIP_NOTICE: [RX_SKIPPED][size u32 LE], a message of that size was not
+  // sent because it is larger than the receive limit the client gave in CID_REQ. At most one in 10 s.
+  RX_SKIPPED: 0xC9,
+  // Server → client, after CID_RES: [0xCA][id 6 bytes][key 22 bytes] the resume ID and key of this
+  // anonymous CID (CAPS.RESUME). Logging in with ID '?' ‖ id ‖ 0 and the key on a later connection
+  // from the same address gives the same CID back.
+  CID_KEY: 0xCA,
   // ..
   LOOP: 0xCB,
   ECHO: 0xCC,
@@ -587,6 +614,12 @@ let IOMsg = {
   SUBSCRIBE_REQ: 0xD4,
   UNSUBSCRIBE: 0xD5,
   SERVER_SIGNAL: 0xD6,
+  // Server -> client with CAPS.SENDER, a direct message ('cid@topic') with its sender's CID:
+  // [SIGNAL_FROM][fromLen u8][from][tagLen u8][tag][payloadType u8][payload]. Others get SIGNAL.
+  SIGNAL_FROM: 0xD7,
+  // The answer to SIGNAL_REQ ([SIGNAL_REQ][mid u16 LE] + a SIGNAL without its type byte), with
+  // CAPS.SIGNAL_RESULT: [SIGNAL_RES][mid u16 LE][code u8][count u16 LE], see SIGNAL_CODE.
+  SIGNAL_RES: 0xD8,
 
   // ..
   IAM: 0xD9,
@@ -617,16 +650,56 @@ for (let c in IOMsg) { IOMsg[IOMsg[c]] = c; }
 
 
 /**
+ * Capability bits of CID_REQ and SERVER_CAPS. Only ever append.
+ * SIGNAL_RESULT: the client sends SIGNAL_REQ and reads SIGNAL_RES (io.deliver()).
+ * SENDER: the client reads SIGNAL_FROM (io.from).
+ * RX_SKIP_NOTICE: the client reads RX_SKIPPED ('rx_skipped').
+ * RESUME: the client reads CID_KEY and resumes its anonymous CID when it connects again (io.resumed).
+ */
+const CAPS = Object.freeze({
+  SIGNAL_RESULT: 1,
+  SENDER: 2,
+  RX_SKIP_NOTICE: 4,
+  RESUME: 8
+});
+
+/**
+ * The code of SIGNAL_RES: what the server did with a SIGNAL_REQ. OK means handed to that many
+ * connections, not that a device acted on it. A CID blocked by its delivery policy answers NO_TARGET,
+ * the same as one that is not connected.
+ */
+const SIGNAL_CODE = {
+  OK: 0,
+  NO_TARGET: 1,      // no such CID online
+  NO_SUBSCRIBER: 2,  // nobody subscribes to the channel
+  TOO_BIG: 3,        // over the receiver's limit or the sender's maxMessageBytes
+  RATE_LIMITED: 4,   // dropped by a quota
+  DENIED: 5,         // a reserved tag, a host's tag or refusal, members only
+  BAD_TAG: 6         // the tag is too long or the request is malformed
+};
+for (let c in SIGNAL_CODE) { SIGNAL_CODE[SIGNAL_CODE[c]] = c; }
+
+/**
  * @typedef {object} STATUS
  * @property {number} OK
+ * @property {number} NOT_FOUND
+ * @property {number} DENIED
+ * @property {number} BAD_REQUEST
+ * @property {number} RATE_LIMITED
+ * @property {number} UNAVAILABLE
  * @property {number} ERROR
  */
 // service response status code
-const STATUS$1 = {
+const STATUS = {
   OK: 0,
   //0~127: success
   //128~255: fail
-  ERROR: 255
+  NOT_FOUND: 128,     // no such service (target) or topic
+  DENIED: 129,        // not allowed for this connection
+  BAD_REQUEST: 130,   // wrong arguments
+  RATE_LIMITED: 131,  // over a limit; try later
+  UNAVAILABLE: 132,   // a temporary failure
+  ERROR: 255          // any other failure
 };
 
 const encoder$3 = new TextEncoder();
@@ -859,7 +932,10 @@ function flushSubscriptions(io) {
 const INTERNAL_EVENTS = new Set(['open', 'close', 'closed', 'socket_data', 'change', 'error', 'message',
   'connecting', 'closing', 'server_ready', 'auth_req', 'auth_res', 'auth_fail', 'auth_clear',
   'cid_req', 'cid_res', 'ready', 'stop', 'redirecting', 'pong', 'echo', 'iam_res', 'over_size',
-  'text_message']);
+  'text_message', 'rx_skipped']);
+
+// [CID_REQ][rxLimit u32 LE: 0, no limit][caps u32 LE]; an older server reads the first five bytes only.
+const cidReq = (caps) => Buffer$1.from([IOMsg.CID_REQ, 0, 0, 0, 0, caps & 0xff, caps >>> 8 & 0xff, caps >>> 16 & 0xff, caps >>> 24 & 0xff]);
 
 function byteToUrl(buffer) {
   //ipv4(4bytes) , port(2bytes)
@@ -984,11 +1060,7 @@ class IOCore extends EventEmitter {
      * @type {boolean}
      */
     this.TLS = false; // true if protocol is wss(TLS)
-    /**
-     * Encryption mode.
-     * @type {number}
-     */
-    this.encMode = ENC_MODE.AUTO;
+    this.encMode = ENC_MODE.AUTO; // accessor below: NO also tells the server after login
     /**
      * Indicates if authentication is used.
      * @type {boolean}
@@ -1022,11 +1094,62 @@ class IOCore extends EventEmitter {
     this.mid = 0;  // promise message id 
 
     /**
-     * This connection's quota as told by the server (QUOTA). maxMessageBytes: largest message
-     * send() passes on; null: no limit (also until the server tells).
-     * @type {{ maxMessageBytes: number | null }}
+     * Capabilities this client asks the server for when it connects (CAPS bits). Set before the
+     * connection opens to ask for fewer; 0 sends the plain one-byte CID_REQ of older clients.
+     * @type {number}
      */
-    this.quota = { maxMessageBytes: null };
+    this.wantCaps = CAPS.SIGNAL_RESULT | CAPS.SENDER | CAPS.RX_SKIP_NOTICE | CAPS.RESUME;
+    /**
+     * True when this connection took back the anonymous CID of the one before it (CAPS.RESUME): io.cid
+     * is unchanged and those who subscribed to its tags still receive them. Set before 'ready'.
+     * @type {boolean}
+     */
+    this.resumed = false;
+    /**
+     * Where the resume key of an anonymous CID is kept. 'memory' (default): this object, so the CID
+     * survives a reconnect. 'session' (browsers): also over a reload of the page, through
+     * sessionStorage. The key is written there only while the page is hidden away (pagehide) and taken
+     * out when a page loads, so a duplicated tab never gets a copy and two tabs never fight for one
+     * CID. Set before the connection opens. Without sessionStorage it is the same as 'memory'.
+     * @type {'memory'|'session'}
+     */
+    this.resume = 'memory';
+    /**
+     * With resume 'session': tells the connections of one page to the same URL apart (each keeps its own
+     * key). Give each a fixed name, e.g. 'light1'; the default '' is for a page's only connection.
+     * @type {string}
+     */
+    this.resumeName = '';
+    // { id: 6 bytes, key: string } the server gave for this anonymous CID (CID_KEY).
+    this._resume = null;
+    this._resumeLoaded = false;  // the stored key was looked for (once per object)
+    this._resumeWatch = null;    // page listeners of resume 'session'
+    this._resuming = false;   // a resume login is on its way on this connection
+    this._resumeOk = false;   // and it was accepted
+    /**
+     * Capabilities agreed with the server on this connection (CAPS bits); 0 with an older server and
+     * while not connected. See can().
+     * @type {number}
+     */
+    this.caps = 0;
+    /**
+     * The CID that sent the direct message ('@topic') now being handled, when the server tells it
+     * (CAPS.SENDER); null otherwise and outside a handler. Read it inside the handler, before any await.
+     * @type {string|null}
+     */
+    this.from = null;
+
+    /**
+     * This connection's quota as told by the server (QUOTA); null: no limit, or not told (also until
+     * the server tells, and the fields after maxMessageBytes from a server before 10.9.0).
+     * maxMessageBytes: largest message send() passes on. msgPerSec, bytesPerSec: what the server
+     * accepts a second, msgBurst: messages it accepts at once (over these it drops messages),
+     * bytesBurst: bytes it accepts at once (a server before bytesBurst: null, read bytesPerSec then).
+     * retainSize, retainTags, retainBytes: one retained value, and the retained tags and bytes of
+     * this connection.
+     * @type {{ maxMessageBytes: number | null, msgPerSec: number | null, msgBurst: number | null, bytesPerSec: number | null, retainSize: number | null, retainTags: number | null, retainBytes: number | null, bytesBurst: number | null }}
+     */
+    this.quota = Object.fromEntries(QUOTA_FIELDS.map(key => [key, null]));
     /**
      * Server settings.
      * @type {object}
@@ -1116,6 +1239,7 @@ class IOCore extends EventEmitter {
     this.promiseMap.clear();
     this._manualSubscriptions.clear();
     this.cid = '';
+    this.caps = 0;
     if (this.boho) this.boho.isAuthorized = false;
     if (this.state !== STATE.STOP && this.stateChange('closed')) {
       this.emit('closed');
@@ -1141,6 +1265,7 @@ class IOCore extends EventEmitter {
    */
   destroy() {
     this.stop();
+    this.unwatchResume();
     this.removeAllListeners();
 
     this.channels.clear();
@@ -1309,6 +1434,15 @@ class IOCore extends EventEmitter {
    * @returns {this} 
    */
   login(id, key) {
+    // A connection that resumed (or is resuming) an anonymous CID has used its login challenge:
+    // logging in takes a new connection, which logs in with these values when it opens.
+    if (this._resuming || this._resumeOk) {
+      this._resume = null;
+      this._resuming = this._resumeOk = false;
+      this.auth(id, key);
+      if (this.useAuth && this.socket && !this._closed) this.redirect(this.url);
+      return this
+    }
     if( this.serverTimeNonce ){
       this.auth(id, key);
       this.useAuth = true;
@@ -1443,6 +1577,7 @@ class IOCore extends EventEmitter {
         // 'ready': a signal sent from a ready handler reaches the server after our own subscriptions.
         // stateChange() without a message emits 'change' only; false means a handler moved the state on.
         this._reconnectAttempts = 0;
+        this.resumed = this._resumeOk;
         if (!this.stateChange('ready')) break;
         this.subscribe_channels();
         // From here listen() and link() subscribe a new tag at once; before (in a 'change' handler
@@ -1458,8 +1593,14 @@ class IOCore extends EventEmitter {
 
       case IOMsg.QUOTA: {
         if (buffer.byteLength < 5) break;
-        const maxMessageBytes = (buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000;
-        this.quota = { maxMessageBytes: maxMessageBytes || null };
+        // u32 LE values in QUOTA_FIELDS order, 0: unlimited. A server before 10.9.0 sends the first only.
+        const quota = {};
+        QUOTA_FIELDS.forEach((key, i) => {
+          const at = 1 + i * 4;
+          if (buffer.byteLength < at + 4) { quota[key] = null; return; }
+          quota[key] = ((buffer[at] | buffer[at + 1] << 8 | buffer[at + 2] << 16) + buffer[at + 3] * 0x1000000) || null;
+        });
+        this.quota = quota;
         break;
       }
 
@@ -1490,13 +1631,23 @@ class IOCore extends EventEmitter {
         this.clearHelloTimer();
         buffer.copy(this.serverTimeNonce);
         if (!this.stateChange('server_ready', 'server_ready')) break;
+        this._resuming = this._resumeOk = false;
         if (this.useAuth) {
+          this._resume = null; // a login has its own CID
           this.send(this.boho.auth_req(buffer));
           this.stateChange('auth_req','auth_req');
           // CID_REQ will be called, after auth_res.
+        } else if ((this._resume ?? this.loadResume()) && (this.wantCaps & CAPS.RESUME)) {
+          // Take the anonymous CID back: a login with the resume ID ('?' ‖ id ‖ 0) and key. The app
+          // sees no login state; AUTH_FAIL (e.g. the server restarted) just asks for a new CID.
+          this.boho.copy_id8(Uint8Array.from([0x3F, ...this._resume.id, 0]));
+          this.boho.set_key(this._resume.key);
+          this._resuming = true;
+          this.send(this.boho.auth_req(buffer));
         } else {
           // CID_REQ here, if not using auth.
-          this.send(Buffer$1.from([IOMsg.CID_REQ]));
+          this.caps = 0;
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer$1.from([IOMsg.CID_REQ]));
         }
         break;
 
@@ -1515,9 +1666,41 @@ class IOCore extends EventEmitter {
         }
         break;
 
+      case IOMsg.SERVER_CAPS:
+        if (buffer.byteLength >= 5) {
+          this.caps = ((buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000) & this.wantCaps;
+        }
+        break;
+
+      case IOMsg.CID_KEY:
+        if (buffer.byteLength === 29 && !this.useAuth) {
+          this._resume = { id: Uint8Array.from(buffer.subarray(1, 7)), key: decoder$4.decode(buffer.subarray(7)) };
+          this.watchResume();
+        }
+        break;
+
+      case IOMsg.RX_SKIPPED:
+        // A message of this size was not sent to us: larger than the receive limit we gave.
+        if (buffer.byteLength >= 5) {
+          this.emit('rx_skipped', (buffer[1] | buffer[2] << 8 | buffer[3] << 16) + buffer[4] * 0x1000000);
+        }
+        break;
+
+      case IOMsg.SIGNAL_RES:
+        if (buffer.byteLength >= 6) this.signalResult(buffer[1] | buffer[2] << 8, buffer[3], buffer[4] | buffer[5] << 8);
+        break;
+
+      case IOMsg.SIGNAL_FROM:
       case IOMsg.SIGNAL_E2E:
       case IOMsg.SIGNAL:
         try {
+          let from = null;
+          if (msgType === IOMsg.SIGNAL_FROM) {
+            // [type][fromLen][from] + the rest of a SIGNAL
+            const fromLen = buffer.readUint8(1);
+            from = decoder$4.decode(buffer.subarray(2, 2 + fromLen));
+            buffer = buffer.subarray(1 + fromLen);
+          }
           let tagLen = buffer.readUint8(1);
           let tagBuf = buffer.subarray(2, 2 + tagLen);
           let tag = decoder$4.decode(tagBuf);
@@ -1533,8 +1716,14 @@ class IOCore extends EventEmitter {
           const args = decodeSignalArgs(payloadType, payloadBuffer);
           if (args) {
             if (tag.indexOf('@') === 0) {
-              this.emit('@', tag, ...args);
-              if (tag !== '@') this.emit(tag, tag, ...args);
+              // Handlers run synchronously here: io.from is the sender while they do.
+              this.from = from;
+              try {
+                this.emit('@', tag, ...args);
+                if (tag !== '@') this.emit(tag, tag, ...args);
+              } finally {
+                this.from = null;
+              }
             } else {
               // A channel whose name is one of the client's own events reaches 'message' only.
               if (!INTERNAL_EVENTS.has(tag)) this.emit(tag, tag, ...args);
@@ -1553,18 +1742,48 @@ class IOCore extends EventEmitter {
         break;
 
       case mt.BohoMsg.AUTH_FAIL:
+        if (this._resuming) {
+          // The CID could not be taken back: forget it and go on as a new anonymous connection.
+          this._resuming = false;
+          this._resume = null;
+          this.boho.clearAuth();
+          this.caps = 0;
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer$1.from([IOMsg.CID_REQ]));
+          break;
+        }
         this.boho.isAuthorized = false;
         this.stateChange('auth_fail', 'auth_fail from server.');
         break;
 
       case mt.BohoMsg.AUTH_RES:
+        if (this._resuming) {
+          this._resuming = false;
+          if (this.boho.verify_auth_res(buffer)) {
+            this._resumeOk = true;
+            this.syncEncMode(true);
+            this.caps = 0;
+            this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer$1.from([IOMsg.CID_REQ]));
+          } else {
+            // Not the server that gave the key: start over on a new connection.
+            this._resume = null;
+            this.boho.clearAuth();
+            this.close();
+          }
+          break;
+        }
         if (this.boho.verify_auth_res(buffer)) {
           if (!this.stateChange('auth_res', 'server sent auth_res')) break;
-          this.send(Buffer$1.from([IOMsg.CID_REQ]));
+          this.syncEncMode(true); // before CID_REQ, so CID_RES and retained messages come plain with encMode NO
+          this.caps = 0;
+          this.send(this.wantCaps ? cidReq(this.wantCaps) : Buffer$1.from([IOMsg.CID_REQ]));
         } else {
           this.boho.isAuthorized = false;
           this.stateChange('auth_fail', 'verify_auth_res() invalid server_hmac');
         }
+        break;
+
+      // Sent after SERVER_TIME_NONCE, which is this client's hello: nothing more to do.
+      case IOMsg.SERVER_READY:
         break;
 
       default:
@@ -1683,17 +1902,41 @@ class IOCore extends EventEmitter {
   /**
    * Sends data over the WebSocket.
    * @param {Buffer} data - The data buffer to send.
+   * @returns {boolean} true when the data was handed to the open socket; false when it was dropped
+   *   (the socket is not open, or the data is over the quota's maxMessageBytes).
    */
   send(data) {
     const maxMessageBytes = this.quota.maxMessageBytes;
     if (maxMessageBytes !== null && data.byteLength > maxMessageBytes) {
       this.emit('over_size');
       console.log(`## quota: ${data.byteLength} bytes is over this connection's maxMessageBytes ${maxMessageBytes}`);
-      return
+      return false
     }
     // console.log(`C->[${IOMsg[ data[0]]}]`)
     if (data[0] !== IOMsg.PING && data[0] !== IOMsg.PONG) this._sentSinceAck = true;
-    this.socket_send(data);
+    return this.socket_send(data) === true;
+  }
+
+  /**
+   * Encryption mode of what this client sends (ENC_MODE). While logged in without TLS, setting NO also
+   * tells the server (IOMsg.ENC_MODE, sent encrypted) to send plain to this connection; AUTO or YES
+   * turns that back. A server with security.requireEncryption keeps encrypting (and closes a client
+   * that then sends plain signals); an older server ignores the message and keeps encrypting.
+   * @type {number}
+   */
+  get encMode() { return this._encMode }
+  set encMode(mode) {
+    this._encMode = mode;
+    this.syncEncMode();
+  }
+
+  /** Tells the server how to send to this connection when that differs from what it was told last. */
+  syncEncMode(afterLogin = false) {
+    if (afterLogin) this._serverPlain = false; // a new login: the server starts at AUTO
+    const plain = this._encMode === ENC_MODE.NO;
+    if (!this.boho?.isAuthorized || this.TLS || plain === Boolean(this._serverPlain)) return
+    this.send_enc_mode(Buffer$1.from([IOMsg.ENC_MODE, plain ? ENC_MODE.NO : ENC_MODE.AUTO]), true);
+    this._serverPlain = plain;
   }
 
   /**
@@ -1716,9 +1959,10 @@ class IOCore extends EventEmitter {
    * Like an unconnected socket, a destroyed instance silently drops the data.
    * @param {Buffer} data - The data buffer to send.
    * @param {boolean} [useEncryption] - Optional. Force encryption or not. If undefined, uses default policy.
+   * @returns {boolean} true when the data was handed to the open socket (see send()).
    */
   send_enc_mode(data, useEncryption) {
-    if (!this.boho) return; // destroyed
+    if (!this.boho) return false; // destroyed
     // Queued (un)subscriptions go first, so messages keep the order they were made in.
     if (this._subscriptionQueue.groups.length && !this._subscriptionQueue.flushing) flushSubscriptions(this);
 
@@ -1732,20 +1976,32 @@ class IOCore extends EventEmitter {
       // encrypt signal_header area only. payload is encrypted with e2e key already.
       let tagLen = data[1];
       let encHeader = this.boho.encrypt_session(data.subarray(0, 3 + tagLen), mt.BohoMsg.ENC_E2E);
-      this.send(Buffer$1.concat([encHeader, data.subarray(3 + tagLen)]));
+      return this.send(Buffer$1.concat([encHeader, data.subarray(3 + tagLen)]))
       // console.log('<< send_enc_mode [ ENC_E2E ]')
 
     } else if (useEncryption) {
       // console.log('<< send_enc_mode [ ENC ]')
       let encPack = this.boho.encrypt_session(data);
-      this.send(encPack);
+      return this.send(encPack)
     } else {
       // console.log('<< send_enc_mode  [ PLAIN ]' )
-      this.send(data);
+      return this.send(data)
     }
 
   }
 
+
+  /**
+   * The next message ID of call() and deliver() (u16, shared): one no pending request is using, so an
+   * answer or a timeout never settles another request. -1 when all 65536 are waiting.
+   * @returns {number}
+   */
+  nextMid() {
+    if (this.promiseMap.size > 0xffff) return -1
+    do this.mid = (this.mid + 1) & 0xffff;
+    while (this.promiseMap.has(this.mid))
+    return this.mid
+  }
 
   /**
    * Sets a message promise for a given message ID.
@@ -1756,7 +2012,10 @@ class IOCore extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timeoutId = setTimeout(e => {
         if (this.promiseMap.has(mid)) {
-          reject('timeout');
+          // An Error (message 'timeout', code 'TIMEOUT'); before 10.15.0 the string 'timeout'.
+          const error = new Error('timeout');
+          error.code = 'TIMEOUT';
+          reject(error);
           this.promiseMap.delete(mid);
         }
       }, this.promiseTimeOut);
@@ -1798,22 +2057,153 @@ class IOCore extends EventEmitter {
    * Sends a signal with a tag and arguments.
    * @param {string} tag - The signal tag.
    * @param {...any} args - Arguments for the signal.
+   * @returns {boolean} See signal().
    */
   publish(tag, ...args) {
-    this.signal(tag, ...args);
+    return this.signal(tag, ...args)
   }
 
   /**
    * Sends a signal with a tag and arguments.
    * @param {string} tag - The signal tag.
    * @param {...any} args - Arguments for the signal.
+   * @returns {boolean} true when the signal was handed to the open connection; false when it was
+   *   dropped here (not connected, destroyed, or over the quota's maxMessageBytes). Nothing is
+   *   queued for later. true does not mean that anyone received it.
    * @throws {TypeError} If tag is not a string.
    */
   signal(tag, ...args) {
     if (typeof tag !== 'string') throw TypeError('tag should be string.')
     if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag);
     let signalPack = getSignalPack(tag, ...args);
-    this.send_enc_mode(signalPack);
+    return this.send_enc_mode(signalPack)
+  }
+
+  /**
+   * True when the server agreed to a capability on this connection.
+   * @param {'SIGNAL_RESULT'|'SENDER'|'RX_SKIP_NOTICE'|'RESUME'} name
+   * @returns {boolean}
+   */
+  can(name) {
+    return Boolean(CAPS[name] && (this.caps & CAPS[name]))
+  }
+
+  // --- resume 'session': the key of an anonymous CID over a page reload (browsers) ---
+
+  /** sessionStorage key of this connection's resume key. */
+  resumeStorageKey() {
+    return 'iosignal.resume:' + (this.url ?? '') + (this.resumeName ? '|' + this.resumeName : '')
+  }
+
+  // Takes the stored key (and removes it: a tab duplicated later must not find it). Once per object.
+  loadResume() {
+    if (this._resumeLoaded || this.resume !== 'session') return null
+    this._resumeLoaded = true;
+    try {
+      const storage = globalThis.sessionStorage;
+      const name = this.resumeStorageKey();
+      const text = storage?.getItem(name);
+      if (!text) return null
+      storage.removeItem(name);
+      const { id, key } = JSON.parse(text);
+      if (!Array.isArray(id) || id.length !== 6 || !id.every(b => Number.isInteger(b) && b >= 0 && b <= 255)) return null
+      if (typeof key !== 'string' || key.length !== 22) return null
+      this._resume = { id: Uint8Array.from(id), key };
+      this.watchResume();
+    } catch (error) {
+      // No storage, or it is blocked: memory only.
+    }
+    return this._resume
+  }
+
+  /**
+   * With resume 'session': writes the key of this anonymous CID to sessionStorage now. The client does
+   * this by itself when the page goes away (pagehide); a page that destroys its connections earlier
+   * (in a beforeunload handler) calls it first, since destroy() stops the client's own watching.
+   * Do not call it while the page stays: a tab duplicated then would take the same CID.
+   * @returns {boolean} whether a key was written
+   */
+  saveResume() {
+    try {
+      if (this.resume !== 'session' || !this._resume || this.useAuth) return false
+      const storage = globalThis.sessionStorage;
+      if (!storage) return false
+      storage.setItem(this.resumeStorageKey(), JSON.stringify({ id: [...this._resume.id], key: this._resume.key }));
+      return true
+    } catch (error) {
+      return false // storage full or blocked
+    }
+  }
+
+  // Writes the key when the page goes away (reload, navigation), removes it when the page comes back
+  // from the back/forward cache: it is in storage only while no page is using it.
+  watchResume() {
+    if (this._resumeWatch || this.resume !== 'session') return
+    const target = globalThis;
+    if (typeof target.addEventListener !== 'function' || !target.sessionStorage) return
+    const hide = () => { this.saveResume(); };
+    const show = () => {
+      try { target.sessionStorage.removeItem(this.resumeStorageKey()); } catch (error) { /* blocked */ }
+    };
+    target.addEventListener('pagehide', hide);
+    target.addEventListener('pageshow', show);
+    this._resumeWatch = { target, hide, show };
+  }
+
+  unwatchResume() {
+    const watch = this._resumeWatch;
+    if (!watch) return
+    this._resumeWatch = null;
+    watch.target.removeEventListener?.('pagehide', watch.hide);
+    watch.target.removeEventListener?.('pageshow', watch.show);
+  }
+
+  /**
+   * signal() with the server's answer: resolves with the number of connections the message was
+   * handed to (1 for a direct 'cid@topic' message, the subscribers reached for a channel). That the
+   * broker handed it over does not mean a device acted on it.
+   * Rejects with an Error whose code is NO_TARGET (no such CID online), NO_SUBSCRIBER, TOO_BIG,
+   * RATE_LIMITED, DENIED, BAD_TAG, TIMEOUT, CONNECTION_CLOSED (not connected, or closed before the
+   * answer), BUSY (65536 requests are already waiting; not sent) or UNSUPPORTED (the server has no
+   * SIGNAL_RESULT capability: see can()).
+   * @param {string} tag - The signal tag.
+   * @param {...any} args - Arguments for the signal.
+   * @returns {Promise<number>}
+   * @throws {TypeError} If tag is not a string.
+   */
+  deliver(tag, ...args) {
+    if (typeof tag !== 'string') throw TypeError('tag should be string.')
+    if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag);
+    const signalPack = getSignalPack(tag, ...args);
+    const fail = (code, message) => { const error = new Error(message); error.code = code; return Promise.reject(error) };
+    if (this.state !== STATE.READY) return fail('CONNECTION_CLOSED', 'Not connected')
+    if (!this.can('SIGNAL_RESULT')) return fail('UNSUPPORTED', 'The server does not answer SIGNAL_REQ')
+    const mid = this.nextMid();
+    if (mid < 0) return fail('BUSY', 'Too many requests are waiting for an answer')
+    // [SIGNAL_REQ][mid u16 LE] + the SIGNAL without its type byte
+    const request = Buffer$1.concat([Buffer$1.from([IOMsg.SIGNAL_REQ, mid & 0xff, mid >>> 8]), signalPack.subarray(1)]);
+    const promise = this.setMsgPromise(mid);
+    if (!this.send_enc_mode(request)) {
+      const pending = this.promiseMap.get(mid);
+      if (pending) { clearTimeout(pending[2]); this.promiseMap.delete(mid); }
+      promise.catch(() => {});
+      return fail('TOO_BIG', "Not sent: over this connection's maxMessageBytes")
+    }
+    return promise
+  }
+
+  // SIGNAL_RES: settles the deliver() promise of that message ID.
+  signalResult(mid, code, count) {
+    const pending = this.promiseMap.get(mid);
+    if (!pending) return
+    const [resolve, reject, timeoutId] = pending;
+    clearTimeout(timeoutId);
+    this.promiseMap.delete(mid);
+    if (code === SIGNAL_CODE.OK) return resolve(count)
+    const name = SIGNAL_CODE[code] ?? 'ERROR';
+    const error = new Error(name);
+    error.code = name;
+    reject(error);
   }
 
   /**
@@ -1831,13 +2221,14 @@ class IOCore extends EventEmitter {
    * @param {string} tag - The signal tag.
    * @param {Buffer} data - The data to encrypt and send.
    * @param {string} key - The encryption key.
+   * @returns {boolean} See signal(); false too when not logged in.
    * @throws {TypeError} If tag is not a string.
    */
   signal_e2e(tag, data, key) {
 
     const tagEncoded = encodeTag(tag);
     if (tag.startsWith('@') && this.cid) encodeTag(this.cid + tag);
-    if( !this.boho?.isAuthorized ) return;
+    if( !this.boho?.isAuthorized ) return false;
     let dataPack = $$1.B8(data);
 
     //encrypt payload area with key
@@ -1852,7 +2243,7 @@ class IOCore extends EventEmitter {
       $$1.MB('#payload', sercretPack)
     );
 
-    this.send_enc_mode(signalPack);
+    return this.send_enc_mode(signalPack)
   }
 
 
@@ -1872,12 +2263,17 @@ class IOCore extends EventEmitter {
       error.code = 'CONNECTION_CLOSED';
       return Promise.reject(error);
     }
-    this.mid = (this.mid + 1) & 0xffff;
+    const mid = this.nextMid();
+    if (mid < 0) {
+      const error = new Error('Too many requests are waiting for an answer');
+      error.code = 'BUSY';
+      return Promise.reject(error);
+    }
     let sigPack;
     if (args.length > 0) {
       sigPack = $$1.pack(
         $$1.MB('#MsgType', '8', IOMsg.CALL),
-        $$1.MB('mid', '16', this.mid),
+        $$1.MB('mid', '16', mid),
         $$1.MB('target', target),
         $$1.MB('topic', topic),
         $$1.MBA(...args)
@@ -1885,13 +2281,13 @@ class IOCore extends EventEmitter {
     } else {
       sigPack = $$1.pack(
         $$1.MB('#MsgType', '8', IOMsg.CALL),
-        $$1.MB('mid', '16', this.mid),
+        $$1.MB('mid', '16', mid),
         $$1.MB('target', target),
         $$1.MB('topic', topic)
       );
     }
     this.send_enc_mode(sigPack);
-    return this.setMsgPromise(this.mid)
+    return this.setMsgPromise(mid)
   }
 
 
@@ -2024,6 +2420,49 @@ class IOCore extends EventEmitter {
   }
 
 
+
+  /**
+   * Who is on a channel: follows '<channel>$who' (a server with the option presence: { enabled: true }, 10.16.0 or later; else nothing comes) and
+   * keeps the set of CIDs subscribed to the channel. It does not subscribe to the channel itself.
+   * The handler is called on every change with { members, joined, left, count, complete }: joined and
+   * left are arrays of CIDs of this change (both empty for a list; a long list comes in several calls).
+   * complete is false until a list came and when the server only tells the number (count; more than its maxList).
+   * A reconnect brings the list again. Call it in setup code or after ready, like link().
+   * @param {string} channel - A channel ('room') or a home channel ('#room').
+   * @param {Function} [handler]
+   * @returns {{ members: Set<string>, count: number, complete: boolean, stop: Function }}
+   */
+  presence(channel, handler) {
+    if (typeof channel !== 'string' || !channel || channel.includes('@')) throw TypeError('presence: a channel name')
+    if (handler !== undefined && typeof handler !== 'function') throw TypeError('handler is not a function.')
+    const tag = channel + '$who';
+    const scope = 'presence:' + channel + ':' + (this._presenceSeq = (this._presenceSeq ?? 0) + 1);
+    const state = { members: new Set(), count: 0, complete: false, stop: () => this.unlinkAll(scope) };
+    const cids = text => text.length > 1 ? text.slice(1).split(',') : [];
+    this.link(scope, tag, (t, text) => {
+      if (typeof text !== 'string' || !text) return
+      let joined = [], left = [];
+      switch (text[0]) {
+        case '=': state.members = new Set(cids(text)); state.complete = true; break
+        case '&': for (const cid of cids(text)) state.members.add(cid); break
+        case '+': joined = cids(text).filter(cid => !state.members.has(cid)); for (const cid of joined) state.members.add(cid); break
+        case '-': left = cids(text).filter(cid => state.members.delete(cid)); break
+        case '*': {
+          const n = Number(text.slice(1));
+          if (!Number.isSafeInteger(n) || n < 0) return
+          state.members = new Set(); state.count = n; state.complete = false;
+          handler?.({ members: state.members, joined, left, count: n, complete: false });
+          return
+        }
+        default: return
+      }
+      if (state.complete) state.count = state.members.size;
+      else if (text[0] === '+') state.count += joined.length ? 1 : 0;
+      else if (text[0] === '-') state.count = Math.max(0, state.count - 1);
+      handler?.({ members: state.members, joined, left, count: state.count, complete: state.complete });
+    });
+    return state
+  }
 
   /**
    * Associates handlers with a local component for scoped teardown.
@@ -2492,7 +2931,9 @@ class IOCongSocket extends IOCore {
       this.txCounter++;
       this.txBytes += packData.byteLength;
       this.lastTxRxTime = Date.now();
+      return true
     }
+    return false
   }
 
 }
@@ -2531,6 +2972,11 @@ var hasRequiredBufferUtil;
 function requireBufferUtil () {
 	if (hasRequiredBufferUtil) return bufferUtil.exports;
 	hasRequiredBufferUtil = 1;
+
+	const { websocketMask, websocketUnmask } = http;
+	const {
+	  types: { isAnyArrayBuffer }
+	} = require$$1;
 
 	const { EMPTY_BUFFER } = requireConstants();
 
@@ -2623,7 +3069,7 @@ function requireBufferUtil () {
 
 	  let buf;
 
-	  if (data instanceof ArrayBuffer) {
+	  if (isAnyArrayBuffer(data)) {
 	    buf = new FastBuffer(data);
 	  } else if (ArrayBuffer.isView(data)) {
 	    buf = new FastBuffer(data.buffer, data.byteOffset, data.byteLength);
@@ -2643,8 +3089,17 @@ function requireBufferUtil () {
 	  unmask: _unmask
 	};
 
-	/* istanbul ignore else  */
-	if (!process.env.WS_NO_BUFFER_UTIL) {
+	if (websocketMask) {
+	  bufferUtil.exports.mask = function (source, mask, output, offset, length) {
+	    if (length < 24) _mask(source, mask, output, offset, length);
+	    else websocketMask(source, mask, output, offset, length);
+	  };
+
+	  bufferUtil.exports.unmask = function (buffer, mask) {
+	    if (buffer.length < 24) _unmask(buffer, mask);
+	    else websocketUnmask(buffer, mask);
+	  };
+	} /* istanbul ignore else  */ else if (!process.env.WS_NO_BUFFER_UTIL) {
 	  try {
 	    const bufferUtil$1 = require('bufferutil');
 
@@ -2747,6 +3202,7 @@ function requirePermessageDeflate () {
 	const kCallback = Symbol('callback');
 	const kBuffers = Symbol('buffers');
 	const kError = Symbol('error');
+	const windowBitsRegex = /^(?:[89]|1[0-5])$/;
 
 	//
 	// We limit zlib concurrency, which prevents severe memory fragmentation
@@ -2842,7 +3298,7 @@ function requirePermessageDeflate () {
 	  /**
 	   * Accept an extension negotiation offer/response.
 	   *
-	   * @param {Array} configurations The extension negotiation offers/reponse
+	   * @param {Array} configurations The extension negotiation offers/response
 	   * @return {Object} Accepted configuration
 	   * @public
 	   */
@@ -2973,7 +3429,7 @@ function requirePermessageDeflate () {
 	  /**
 	   * Normalize parameters.
 	   *
-	   * @param {Array} configurations The extension negotiation offers/reponse
+	   * @param {Array} configurations The extension negotiation offers/response
 	   * @return {Array} The offers/response with normalized parameters
 	   * @private
 	   */
@@ -2990,26 +3446,24 @@ function requirePermessageDeflate () {
 
 	        if (key === 'client_max_window_bits') {
 	          if (value !== true) {
-	            const num = +value;
-	            if (!Number.isInteger(num) || num < 8 || num > 15) {
+	            if (!windowBitsRegex.test(value)) {
 	              throw new TypeError(
 	                `Invalid value for parameter "${key}": ${value}`
 	              );
 	            }
-	            value = num;
+	            value = +value;
 	          } else if (!this._isServer) {
 	            throw new TypeError(
 	              `Invalid value for parameter "${key}": ${value}`
 	            );
 	          }
 	        } else if (key === 'server_max_window_bits') {
-	          const num = +value;
-	          if (!Number.isInteger(num) || num < 8 || num > 15) {
+	          if (!windowBitsRegex.test(value)) {
 	            throw new TypeError(
 	              `Invalid value for parameter "${key}": ${value}`
 	            );
 	          }
-	          value = num;
+	          value = +value;
 	        } else if (
 	          key === 'client_no_context_takeover' ||
 	          key === 'server_no_context_takeover'
@@ -3644,7 +4098,23 @@ function requireReceiver () {
 	      return;
 	    }
 
-	    const buf = this.consume(2);
+	    let buf = this._buffers[0];
+
+	    if (buf.length > 2) {
+	      //
+	      // Only advance `this._buffers[0]` by 2 bytes. The first 2 bytes can
+	      // be read directly from `buf` without allocating another buffer via
+	      // `this.consume(2)`.
+	      //
+	      this._bufferedBytes -= 2;
+	      this._buffers[0] = new FastBuffer(
+	        buf.buffer,
+	        buf.byteOffset + 2,
+	        buf.length - 2
+	      );
+	    } else {
+	      buf = this.consume(2);
+	    }
 
 	    if ((buf[0] & 0x30) !== 0x00) {
 	      const error = this.createError(
@@ -3929,6 +4399,14 @@ function requireReceiver () {
 	      }
 	    }
 
+	    //
+	    // The mask is a view into the buffer the stream delivered, which is commonly
+	    // 64 KiB, and it is not needed once the payload above has been unmasked.
+	    // Leaving it set would pin that whole buffer until the next frame arrives,
+	    // which on an idle connection can be indefinitely.
+	    //
+	    this._mask = undefined;
+
 	    if (this._opcode > 0x07) {
 	      this.controlMessage(data, cb);
 	      return;
@@ -4187,10 +4665,10 @@ function requireSender () {
 	hasRequiredSender = 1;
 
 	const { Duplex } = require$$0$2;
-	const { randomFillSync } = require$$1;
+	const { randomFillSync } = require$$1$1;
 	const {
 	  types: { isUint8Array }
-	} = require$$2;
+	} = require$$1;
 
 	const PerMessageDeflate = requirePermessageDeflate();
 	const { EMPTY_BUFFER, kWebSocket, NOOP } = requireConstants();
@@ -4337,7 +4815,9 @@ function requireSender () {
 	      target.writeUIntBE(dataLength, 4, 6);
 	    }
 
-	    if (!options.mask) return [target, data];
+	    if (!options.mask) {
+	      return dataLength ? [target, data] : [target];
+	    }
 
 	    target[1] |= 0x80;
 	    target[offset - 4] = mask[0];
@@ -4345,6 +4825,7 @@ function requireSender () {
 	    target[offset - 2] = mask[2];
 	    target[offset - 1] = mask[3];
 
+	    if (!dataLength) return [target];
 	    if (skipMasking) return [target, data];
 
 	    if (merge) {
@@ -5313,13 +5794,14 @@ function requireWebsocket () {
 	hasRequiredWebsocket = 1;
 
 	const EventEmitter = require$$0$3;
-	const https = require$$1$1;
+	const https = require$$1$2;
 	const http$1 = http;
 	const net$1 = net;
-	const tls = require$$4;
-	const { randomBytes, createHash } = require$$1;
+	const querystring = require$$4;
+	const tls = require$$5;
+	const { randomBytes, createHash } = require$$1$1;
 	const { Duplex, Readable } = require$$0$2;
-	const { URL } = require$$7;
+	const { URL } = require$$8;
 
 	const PerMessageDeflate = requirePermessageDeflate();
 	const Receiver = requireReceiver();
@@ -5385,22 +5867,42 @@ function requireWebsocket () {
 	      this._redirects = 0;
 
 	      if (protocols === undefined) {
-	        protocols = [];
+	        if (!options || options.protocols === undefined) {
+	          protocols = [];
+	        } else if (Array.isArray(options.protocols)) {
+	          protocols = options.protocols;
+	        } else {
+	          protocols = [options.protocols];
+	        }
 	      } else if (!Array.isArray(protocols)) {
 	        if (typeof protocols === 'object' && protocols !== null) {
 	          options = protocols;
-	          protocols = [];
+
+	          if (options.protocols === undefined) {
+	            protocols = [];
+	          } else if (Array.isArray(options.protocols)) {
+	            protocols = options.protocols;
+	          } else {
+	            protocols = [options.protocols];
+	          }
 	        } else {
 	          protocols = [protocols];
 	        }
 	      }
 
-	      initAsClient(this, address, protocols, options);
+	      options = initAsClient(this, address, protocols, options);
 	    } else {
-	      this._autoPong = options.autoPong;
-	      this._closeTimeout = options.closeTimeout;
 	      this._isServer = true;
 	    }
+
+	    if (options.autoPong) {
+	      this._autoPong = true;
+	      this._autoPongComplete = () => autoPongComplete(this);
+	      this._pendingAutoPongs = 0;
+	      this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+	    }
+
+	    this._closeTimeout = options.closeTimeout;
 	  }
 
 	  /**
@@ -5628,7 +6130,6 @@ function requireWebsocket () {
 	      return;
 	    }
 
-	    this._readyState = WebSocket.CLOSING;
 	    this._sender.close(code, data, !this._isServer, (err) => {
 	      //
 	      // This error is handled by the `'error'` listener on the socket. We only
@@ -5646,6 +6147,7 @@ function requireWebsocket () {
 	      }
 	    });
 
+	    this._readyState = WebSocket.CLOSING;
 	    setCloseTimer(this);
 	  }
 
@@ -5962,6 +6464,8 @@ function requireWebsocket () {
 	 *     fragments
 	 * @param {Number} [options.maxPayload=104857600] The maximum allowed message
 	 *     size
+	 * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+	 *     pending automatic pongs
 	 * @param {Number} [options.maxRedirects=10] The maximum number of redirects
 	 *     allowed
 	 * @param {String} [options.origin] Value of the `Origin` or
@@ -5972,6 +6476,7 @@ function requireWebsocket () {
 	 *     `Sec-WebSocket-Version` header
 	 * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
 	 *     not to skip UTF-8 validation for text and close messages
+	 * @return {Object} The resolved options object used for initialization
 	 * @private
 	 */
 	function initAsClient(websocket, address, protocols, options) {
@@ -5983,6 +6488,7 @@ function requireWebsocket () {
 	    maxBufferedChunks: 256 * 1024,
 	    maxFragments: 16 * 1024,
 	    maxPayload: 100 * 1024 * 1024,
+	    maxPendingAutoPongs: 60,
 	    skipUTF8Validation: false,
 	    perMessageDeflate: true,
 	    followRedirects: false,
@@ -5991,15 +6497,13 @@ function requireWebsocket () {
 	    socketPath: undefined,
 	    hostname: undefined,
 	    protocol: undefined,
+	    protocols: undefined,
 	    timeout: undefined,
 	    method: 'GET',
 	    host: undefined,
 	    path: undefined,
 	    port: undefined
 	  };
-
-	  websocket._autoPong = opts.autoPong;
-	  websocket._closeTimeout = opts.closeTimeout;
 
 	  if (!protocolVersions.includes(opts.protocolVersion)) {
 	    throw new RangeError(
@@ -6020,10 +6524,9 @@ function requireWebsocket () {
 	    }
 	  }
 
-	  if (parsedUrl.protocol === 'http:') {
-	    parsedUrl.protocol = 'ws:';
-	  } else if (parsedUrl.protocol === 'https:') {
-	    parsedUrl.protocol = 'wss:';
+	  if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+	    parsedUrl = new URL(parsedUrl);
+	    parsedUrl.protocol = parsedUrl.protocol === 'http:' ? 'ws:' : 'wss:';
 	  }
 
 	  websocket._url = parsedUrl.href;
@@ -6111,14 +6614,22 @@ function requireWebsocket () {
 	    }
 	  }
 	  if (parsedUrl.username || parsedUrl.password) {
-	    opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+	    const username = querystring.unescape(parsedUrl.username);
+	    const password = querystring.unescape(parsedUrl.password);
+
+	    opts.auth = `${username}:${password}`;
 	  }
 
 	  if (isIpcUrl) {
-	    const parts = opts.path.split(':');
+	    const i = opts.path.indexOf(':');
 
-	    opts.socketPath = parts[0];
-	    opts.path = parts[1];
+	    if (i === -1) {
+	      opts.socketPath = opts.path;
+	      opts.path = '';
+	    } else {
+	      opts.socketPath = opts.path.slice(0, i);
+	      opts.path = opts.path.slice(i + 1);
+	    }
 	  }
 
 	  let req;
@@ -6177,7 +6688,19 @@ function requireWebsocket () {
 	        'Basic ' + Buffer.from(opts.auth).toString('base64');
 	    }
 
-	    req = websocket._req = request(opts);
+	    try {
+	      req = websocket._req = request(opts);
+	    } catch (err) {
+	      if (websocket._redirects === 0) throw err;
+
+	      //
+	      // The request is created in a listener of the `'response'` event when
+	      // following a redirect. Emit the error instead of throwing it as it could
+	      // not be caught otherwise.
+	      //
+	      emitErrorAndClose(websocket, err);
+	      return;
+	    }
 
 	    if (websocket._redirects) {
 	      //
@@ -6351,13 +6874,15 @@ function requireWebsocket () {
 	  } else {
 	    req.end();
 	  }
+
+	  return opts;
 	}
 
 	/**
 	 * Emit the `'error'` and `'close'` events.
 	 *
 	 * @param {WebSocket} websocket The WebSocket instance
-	 * @param {Error} The error to emit
+	 * @param {Error} err The error to emit
 	 * @private
 	 */
 	function emitErrorAndClose(websocket, err) {
@@ -6479,8 +7004,19 @@ function requireWebsocket () {
 	  const websocket = this[kWebSocket];
 
 	  websocket._closeFrameReceived = true;
-	  websocket._closeMessage = reason;
 	  websocket._closeCode = code;
+
+	  //
+	  // The reason is a view into the buffer the socket delivered. Copy it so that
+	  // the `WebSocket` does not keep that buffer alive. The copy is not pooled
+	  // because a pooled one would keep the pool alive in the same way.
+	  //
+	  if (reason.length === 0) {
+	    websocket._closeMessage = EMPTY_BUFFER;
+	  } else {
+	    websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+	    websocket._closeMessage.set(reason);
+	  }
 
 	  if (websocket._socket[kWebSocket] === undefined) return;
 
@@ -6558,8 +7094,29 @@ function requireWebsocket () {
 	function receiverOnPing(data) {
 	  const websocket = this[kWebSocket];
 
-	  if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+	  if (websocket._autoPong && websocket.readyState === WebSocket.OPEN) {
+	    if (
+	      websocket._maxPendingAutoPongs > 0 &&
+	      websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs
+	    ) {
+	      websocket.terminate();
+	    } else {
+	      websocket._pendingAutoPongs++;
+	      websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+	    }
+	  }
+
 	  websocket.emit('ping', data);
+	}
+
+	/**
+	 * The callback for automatic pong responses.
+	 *
+	 * @param {WebSocket} websocket The WebSocket instance
+	 * @private
+	 */
+	function autoPongComplete(websocket) {
+	  websocket._pendingAutoPongs--;
 	}
 
 	/**
@@ -6585,7 +7142,7 @@ function requireWebsocket () {
 	/**
 	 * The `Sender` error event handler.
 	 *
-	 * @param {Error} The error
+	 * @param {Error} err The error
 	 * @private
 	 */
 	function senderOnError(err) {
@@ -6985,7 +7542,7 @@ function requireWebsocketServer () {
 	const EventEmitter = require$$0$3;
 	const http$1 = http;
 	const { Duplex } = require$$0$2;
-	const { createHash } = require$$1;
+	const { createHash } = require$$1$1;
 
 	const extension = requireExtension();
 	const PerMessageDeflate = requirePermessageDeflate();
@@ -7029,6 +7586,8 @@ function requireWebsocketServer () {
 	   *     fragments
 	   * @param {Number} [options.maxPayload=104857600] The maximum allowed message
 	   *     size
+	   * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+	   *     pending automatic pongs
 	   * @param {Boolean} [options.noServer=false] Enable no server mode
 	   * @param {String} [options.path] Accept only connections matching this path
 	   * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -7052,6 +7611,7 @@ function requireWebsocketServer () {
 	      maxBufferedChunks: 256 * 1024,
 	      maxFragments: 16 * 1024,
 	      maxPayload: 100 * 1024 * 1024,
+	      maxPendingAutoPongs: 60,
 	      skipUTF8Validation: false,
 	      perMessageDeflate: false,
 	      handleProtocols: null,
@@ -7226,7 +7786,7 @@ function requireWebsocketServer () {
 
 	    const key = req.headers['sec-websocket-key'];
 	    const upgrade = req.headers.upgrade;
-	    const version = +req.headers['sec-websocket-version'];
+	    const version = req.headers['sec-websocket-version'];
 
 	    if (req.method !== 'GET') {
 	      const message = 'Invalid HTTP method';
@@ -7246,7 +7806,7 @@ function requireWebsocketServer () {
 	      return;
 	    }
 
-	    if (version !== 13 && version !== 8) {
+	    if (version !== '13' && version !== '8') {
 	      const message = 'Missing or invalid Sec-WebSocket-Version header';
 	      abortHandshakeOrEmitwsClientError(this, req, socket, 400, message, {
 	        'Sec-WebSocket-Version': '13, 8'
@@ -7306,7 +7866,7 @@ function requireWebsocketServer () {
 	    if (this.options.verifyClient) {
 	      const info = {
 	        origin:
-	          req.headers[`${version === 8 ? 'sec-websocket-origin' : 'origin'}`],
+	          req.headers[`${version === '8' ? 'sec-websocket-origin' : 'origin'}`],
 	        secure: !!(req.socket.authorized || req.socket.encrypted),
 	        req
 	      };
@@ -7618,7 +8178,9 @@ class IOWS extends IOCore {
       this.txCounter++;
       this.txBytes += data.byteLength;
       this.lastTxRxTime = Date.now();
+      return true
     }
+    return false
   }
 
 }
@@ -7633,7 +8195,8 @@ const serverOption = {
   heartbeatInterval: 50000, // ms between liveness checks
   heartbeatGrace: 5000,     // extra ms a peer has to answer before it is closed
   // Max bytes for a single WebSocket message and CongSocket frame. Bounds pre-auth memory use per
-  // connection (ws defaults to 100 MiB); see Remote.rxFrameLimit().
+  // connection (ws defaults to 100 MiB). A connection whose quota has a smaller maxMessageBytes is
+  // held to that before a message is buffered; see Remote.rxFrameLimit().
   maxPayload: 32 * 1024 * 1024,
   // When to use X-Forwarded-For / X-Forwarded-Proto of a WebSocket request:
   // 'private' only if the connecting peer is a loopback/private address, e.g. a reverse proxy on
@@ -7646,6 +8209,50 @@ const serverOption = {
   // Only authenticated connections may send signals or subscribe; an anonymous one that tries
   // gets AUTH_CLEAR and is closed.
   membersOnly: false,
+  // Who is on a channel: a subscriber of '<channel>$who' (also '#x$who' on the home channel) is told the
+  // CIDs subscribed to <channel>: '=a,b' the list (continued with '&c,d'), then '+cid' and '-cid' as they
+  // come and go; '*<n>' only the number while there are more than maxList. Only the server writes these
+  // tags. Nothing is stored; a channel nobody watches costs one map lookup per (un)subscription.
+  // Off by default (2026-12-07): every join and leave goes to every watcher, so a room whose members all
+  // watch costs the square of its size, and the sender's quota does not count these messages. Off: an
+  // ordinary retained channel tag.
+  presence: {
+    enabled: false,
+    maxList: 500,
+  },
+  // A subscriber that reads slowly. coalesceBytes (on by default since 10.16.0; null: off): while a connection has more unsent bytes
+  // than this, retained signals (tags with '$', such as a device's $state) are not written to it but
+  // held, one per tag, the newest replacing the one before; they go out in the order first held once
+  // its unsent bytes fall under half. It then gets the last value of each tag instead of every value in
+  // between. Other signals are not held, so a held value may arrive after a later plain signal.
+  // With null nothing is held: every value is queued and a connection over maxBufferedBytes is closed.
+  // Keep it well under maxBufferedBytes (and a quota profile's), or the connection is closed first.
+  slowPeer: {
+    coalesceBytes: 256 * 1024,
+  },
+  // Protocol features a client may ask for in CID_REQ (see CAPS in constants.js). Features, not limits:
+  // on by default. signalResult: SIGNAL_REQ is answered with SIGNAL_RES. sender: direct messages carry
+  // their sender (SIGNAL_FROM). rxSkipNotice: a message skipped for the client's receive limit is told.
+  capabilities: {
+    signalResult: true,
+    sender: true,
+    rxSkipNotice: true,
+  },
+  // Anonymous CIDs. mode 'random' (default): '?' + 4 random characters, new on every connection.
+  // mode 'address': '?' + 10 characters made from the client's IPv4 address and a per-address index with
+  // secret (required: a string or bytes of 16 bytes or more; changing it changes every anonymous CID).
+  // An old client (a one-byte CID_REQ: IOSignal Arduino before 9) gets a random CID in either mode: some of
+  // them cannot take 11 characters.
+  // resume (address mode only): a client that asks for it gets a key and takes its CID back when it
+  // connects again from the same address within graceMs; subscribers of the CID's tags stay meanwhile.
+  // maxReservedPerAddress: CIDs kept for disconnected clients of one address (null: no limit).
+  anonymousCid: {
+    mode: 'random',
+    secret: null,
+    resume: false,
+    graceMs: 60 * 60 * 1000,
+    maxReservedPerAddress: null,
+  },
   // Connections per public address, checked when a socket is accepted (see AddressLimiter):
   // newPerAddressPerMin new connections, failedPerAddressPerMin connections that ended without a
   // CID (refused logins, Boho 2.x and broken clients) in windowMs, and maxPerAddress open at once.
@@ -7661,6 +8268,16 @@ const serverOption = {
     maxPerAddress: 0,
     msgPerAddressPerSec: 0,
     bytesPerAddressPerSec: 0,
+    msgBurstPerAddress: 0, // messages the address's bucket holds (0: one second of msgPerAddressPerSec)
+    // Anonymous connections one address may use at a time. One counts from its first signal or
+    // subscription until it logs in or closes; a further one is told (quota_exceeded) and closed
+    // after auth.failCloseMs unless it logs in. Logins are never counted.
+    maxAnonymousPerAddress: 0,
+    // An address whose anonymous connections went over msg/bytesPerAddressPerSec in
+    // anonymousPenaltyCount different seconds of windowMs gets no new anonymous connection for
+    // anonymousPenaltyMs. Its open connections and its logins are not touched.
+    anonymousPenaltyCount: 0,
+    anonymousPenaltyMs: 10 * 60 * 1000,
     windowMs: 60000,
     exempt: []
   },
@@ -7688,10 +8305,19 @@ const serverOption = {
   //   maxMessageBytes: largest message the connection may send (larger: OVER_SIZE, dropped)
   //   fanout:          most subscribers one channel publish is delivered to
   //   msgPerSec, bytesPerSec: sustained receive rate (token bucket, 1 s burst); over: dropped
+  //   msgBurst:        messages the bucket holds instead of one second of msgPerSec (a start-up or a
+  //                    page sends several at once)
+  //   bytesBurst:      bytes the bucket holds instead of one second of bytesPerSec (low on average,
+  //                    much at once: a page's first messages, a large retained value)
   //   maxConnections:  connections of one account (uid) at a time; over: the login fails
   //   maxSubscriptions: tags one connection may be subscribed to at a time; over: the tag is left out
   //   deliveriesPerSec: subscribers the connection's publishes reach per second in all (token bucket,
   //                    1 s burst; msgPerSec × fanout without it); over: a publish reaches fewer, like fanout
+  //   maxBufferedBytes: unsent bytes after which the connection is closed (default: the Server's maxBufferedBytes)
+  //   retainSize, retainTags, retainBytes: a retained value must be smaller than retainSize; the tags and
+  //                    bytes one connection may retain under its CID, and again as channel values
+  //                    (default: retain.limitSize, limitCounter/tagsPerOwner, bytesPerConnection/bytesPerOwner)
+  //   retainAccountBytes: retained bytes of all connections of one account (uid) together
   quotas: {},
   anonymousQuota: null, // profile of a connection that has not authenticated (null: unlimited)
 
@@ -7713,16 +8339,28 @@ const serverOption = {
     bytesPerOwner: null,
     anonymousGraceMs: 60 * 60 * 1000,
     // CID retains of one connection (removed with it), and all retained messages of the server.
-    // A value over budget is not stored, and removes the value it would have replaced.
+    // A value over the writer's own budget is not stored, and removes the writer's value it would
+    // have replaced. A value refused by a shared budget (below, bytesTotal, limitCounter) leaves the
+    // stored one.
     bytesPerConnection: null,
-    bytesTotal: null
+    bytesTotal: null,
+    // All anonymous connections of one public address together (CID and channel values, and what
+    // they left in the grace pool); loopback, private and exempt addresses are not counted.
+    bytesPerAddress: null,
+    channelTagsPerAddress: null,
+    // The share of bytesTotal and limitCounter that anonymous writers may hold: the rest stays
+    // free for logins whatever anonymous connections do.
+    bytesAnonymous: null,
+    channelTagsAnonymous: null
   },
 
   // --- Process-wide: read directly where used, not per Server ---
 
   // File logs, off by default. Each file is rotated at maxBytes into path.1 … path.<keep>
   // (maxBytes 0: never). A write error is reported once and never stops the server.
-  // connection, attack: text lines with an ISO time. auth: JSON Lines (one object per line), see
+  // maxDays: no line is kept longer than this many days (0, the default: no age limit).
+  // connection: JSON Lines, who connected (address and CID), when and why it ended, see ConnectionLog;
+  // readable by the server's user only. attack: text lines with an ISO time. auth: JSON Lines (one object per line), see
   // BohoAuth; level 'normal' writes logins, failed logins of known IDs, address blocks and the
   // failure summaries; 'all' also every failed attempt (unknown IDs, blocked addresses, bad packets).
   // A BohoAuth's fileLog option overrides auth for that instance.
@@ -7731,20 +8369,23 @@ const serverOption = {
       use: false,
       path: 'connection.log',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     },
     auth: {
       use: false,
       path: 'auth.log',
       level: 'normal',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     },
     attack: {
       use: false,
       path: 'attack.log',
       maxBytes: 10 * 1024 * 1024,
-      keep: 5
+      keep: 5,
+      maxDays: 0
     }
   },
 
@@ -7780,14 +8421,265 @@ const serverOption = {
   }
 };
 
+// Anonymous CIDs made from the client's address, and resuming one after a reconnect
+// (server option anonymousCid, mode 'address').
+//
+// CID: '?' + 10 lowercase Crockford base32 characters of scramble(IPv4 4 bytes ‖ index u16 LE).
+// The scramble is a keyed permutation of 48 bits (Feistel, 4 rounds, halves of 24 bits; the round
+// function is the first 3 bytes of HMAC-SHA256(secret, [round] ‖ half)), so the server can read the
+// address and the index back from a CID and nobody else can. Clients treat the CID as a plain string.
+//
+// Resume: a client that asked for CAPS.RESUME gets CID_KEY [0xCA][id 6 bytes][key 22 bytes] after
+// CID_RES. When it connects again it logs in (Boho) with the 8-byte ID '?' ‖ id ‖ 0 and that key and
+// gets the same CID back. A reservation outlives its connection by graceMs; a server restart loses all.
+
+const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
+const ROUNDS = 4;
+const INDEXES = 0x10000;
+const SWEEP_MS = 60 * 1000;
+const MAX_ADDRESS_COUNTERS = 100000;
+
+/** First byte of a resume login ID. No registered login ID may start with it (checkLoginId). */
+const RESUME_ID_MARK = 0x3F; // '?'
+
+function roundValue(secret, round, half) {
+  return createHmac('sha256', secret).update(Buffer.from([round, half[0], half[1], half[2]])).digest()
+}
+
+/** The keyed permutation of 6 bytes. @returns {Buffer} 6 bytes */
+function scramble(secret, bytes6) {
+  let left = Buffer.from(bytes6.subarray(0, 3)), right = Buffer.from(bytes6.subarray(3, 6));
+  for (let round = 0; round < ROUNDS; round++) {
+    const f = roundValue(secret, round, right);
+    const next = Buffer.from([left[0] ^ f[0], left[1] ^ f[1], left[2] ^ f[2]]);
+    left = right;
+    right = next;
+  }
+  return Buffer.concat([left, right])
+}
+
+/** 6 bytes (a 48-bit big endian number, two zero bits in front) → '?' + 10 characters. */
+function cidOfBytes(bytes6) {
+  let value = 0n;
+  for (const byte of bytes6) value = value << 8n | BigInt(byte);
+  let cid = '';
+  for (let i = 0; i < 10; i++) {
+    cid = ALPHABET[Number(value & 31n)] + cid;
+    value >>= 5n;
+  }
+  return '?' + cid
+}
+
+/** '?' + 10 characters → 6 bytes, or null when it is not such a CID. */
+function bytesOfCid(cid) {
+  if (typeof cid !== 'string' || cid.length !== 11 || cid[0] !== '?') return null
+  let value = 0n;
+  for (let i = 1; i < 11; i++) {
+    const digit = ALPHABET.indexOf(cid[i]);
+    if (digit < 0) return null
+    value = value << 5n | BigInt(digit);
+  }
+  if (value >> 48n) return null
+  const bytes = Buffer.alloc(6);
+  for (let i = 5; i >= 0; i--) { bytes[i] = Number(value & 255n); value >>= 8n; }
+  return bytes
+}
+
+/** 'a.b.c.d' → 4 bytes, or null when it is not an IPv4 address. */
+function ipv4Bytes(ip) {
+  if (typeof ip !== 'string') return null
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null
+  const bytes = Buffer.alloc(4);
+  for (let i = 0; i < 4; i++) {
+    if (!/^\d{1,3}$/.test(parts[i]) || Number(parts[i]) > 255) return null
+    bytes[i] = Number(parts[i]);
+  }
+  return bytes
+}
+
+function addressCid(secret, ip4, index) {
+  return cidOfBytes(scramble(secret, Buffer.from([ip4[0], ip4[1], ip4[2], ip4[3], index & 255, index >>> 8 & 255])))
+}
+
+class AnonymousCid {
+  /**
+   * @param {object} manager
+   * @param {{ mode: string, secret: string|Uint8Array|null, resume: boolean, graceMs: number,
+   *   maxReservedPerAddress: number|null }} options  checked by the Server
+   */
+  constructor(manager, options) {
+    this.manager = manager;
+    this.mode = options.mode;
+    this.secret = options.secret == null ? null : Buffer.from(options.secret);
+    this.resume = this.mode === 'address' && options.resume === true;
+    this.graceMs = options.graceMs;
+    this.maxReservedPerAddress = options.maxReservedPerAddress ?? null;
+    this.nextIndex = new Map();    // ip → the index to try next
+    this.reservations = new Map(); // cid → { key, ip, id, remote, expiresAt, tags }
+    this.waiting = new Map();      // ip → Set of cids without a connection (in grace), oldest first
+    this.counters = { issued: 0, resumed: 0, resumeFailed: 0, expired: 0 };
+    this.timer = null;
+    if (this.resume) {
+      this.timer = setInterval(() => this.sweep(), SWEEP_MS);
+      this.timer.unref?.();
+    }
+  }
+
+  /** CAPS bits this adds to what the server offers. */
+  get caps() {
+    return this.resume ? CAPS.RESUME : 0
+  }
+
+  /** A CID for this connection from its address, or null (not IPv4, or every index is taken): the caller issues a random one. */
+  issue(remote) {
+    if (this.mode !== 'address') return null
+    const ip4 = ipv4Bytes(remote.ip);
+    if (!ip4) return null
+    const ip = remote.ip;
+    let index = this.nextIndex.get(ip) ?? 0;
+    for (let i = 0; i < INDEXES; i++, index = (index + 1) % INDEXES) {
+      const cid = addressCid(this.secret, ip4, index);
+      if (this.manager.cid2remote.has(cid) || this.reservations.has(cid)) continue
+      if (this.nextIndex.size >= MAX_ADDRESS_COUNTERS && !this.nextIndex.has(ip)) this.nextIndex.clear();
+      this.nextIndex.set(ip, (index + 1) % INDEXES);
+      this.counters.issued++;
+      return cid
+    }
+    return null
+  }
+
+  /**
+   * After CID_RES: a resume key for an anonymous connection that asked for it and holds an address CID.
+   * The key itself is not kept, only what Boho derives from it.
+   */
+  sendKey(remote) {
+    if (!this.resume || !(remote.caps & CAPS.RESUME) || remote.resumed || !remote.isAnonymous) return
+    if (this.reservations.has(remote.cid)) return
+    const id = bytesOfCid(remote.cid);
+    if (!id || !ipv4Bytes(remote.ip)) return
+    const key = randomBytes(16).toString('base64url'); // 22 characters
+    this.reservations.set(remote.cid, {
+      key: mt.deriveKey(key), ip: remote.ip, id, remote, expiresAt: null, tags: new Set()
+    });
+    remote.send(Buffer.concat([Buffer.from([IOMsg.CID_KEY]), id, Buffer.from(key, 'latin1')]));
+  }
+
+  reserved(cid) {
+    return this.reservations.has(cid)
+  }
+
+  /**
+   * A login whose ID starts with '?'. True: the connection now holds its old CID (remote.resumed) and
+   * AUTH_RES was sent. False: nothing changed; the caller answers AUTH_FAIL at once.
+   */
+  tryResume(remote, authReq) {
+    if (!this.resume || remote.cid || authReq.length !== mt.MetaSize.AUTH_REQ || authReq[8] !== 0) return this.failed()
+    const cid = cidOfBytes(authReq.subarray(2, 8));
+    const reservation = this.reservations.get(cid);
+    if (!reservation || reservation.ip !== remote.ip) return this.failed()
+    if (reservation.expiresAt !== null && reservation.expiresAt <= performance$1.now()) return this.failed()
+    remote.boho.copy_key(reservation.key);
+    const authRes = remote.boho.verify_auth_req(authReq);
+    if (!authRes) {
+      remote.boho.clearAuth();
+      return this.failed()
+    }
+    remote._challengeUsed = true;
+
+    const old = reservation.remote;
+    reservation.remote = remote;
+    reservation.expiresAt = null;
+    this.waiting.get(reservation.ip)?.delete(cid);
+    remote.resumed = true;
+    remote.cid = cid;
+    this.manager.cid2remote.set(cid, remote);
+    // The connection this one takes over is still open (its close was not noticed yet): it goes, as
+    // an older duplicate login does. It no longer owns the CID, so its close tells nobody.
+    if (old && old !== remote) this.manager.replaceRemote(old);
+    this.counters.resumed++;
+    remote.setQuota(remote.quotaName, true);
+    remote.send(authRes);
+    return true
+  }
+
+  failed() {
+    this.counters.resumeFailed++;
+    return false
+  }
+
+  /**
+   * The connection that owned a reserved CID closed: the reservation waits graceMs for it to come
+   * back. retainedTags: the CID tags it had retained; their channels keep their subscribers
+   * meanwhile and go when the reservation ends.
+   * @returns {boolean} true when the CID stays reserved
+   */
+  release(remote, retainedTags) {
+    const reservation = this.reservations.get(remote.cid);
+    if (!reservation) return false
+    for (const tag of retainedTags) reservation.tags.add(tag);
+    if (reservation.remote !== remote) return true // taken over by a newer connection
+    if (!(this.graceMs > 0)) {
+      this.drop(remote.cid);
+      return false
+    }
+    reservation.remote = null;
+    reservation.expiresAt = performance$1.now() + this.graceMs;
+    let waiting = this.waiting.get(reservation.ip);
+    if (!waiting) this.waiting.set(reservation.ip, waiting = new Set());
+    waiting.add(remote.cid);
+    if (this.maxReservedPerAddress !== null) {
+      for (const cid of waiting) {
+        if (waiting.size <= this.maxReservedPerAddress) break
+        this.drop(cid);
+      }
+    }
+    return this.reservations.has(remote.cid)
+  }
+
+  /** Ends a reservation and removes the CID channels kept for it. */
+  drop(cid) {
+    const reservation = this.reservations.get(cid);
+    if (!reservation) return
+    this.reservations.delete(cid);
+    const waiting = this.waiting.get(reservation.ip);
+    if (waiting?.delete(cid) && waiting.size === 0) this.waiting.delete(reservation.ip);
+    reservation.key.fill(0);
+    if (this.manager.cid2remote.has(cid)) return // still connected: its channels are in use
+    for (const tag of reservation.tags) this.manager.channel_map.delete(this.manager.CID_PREFIX + cid + '@' + tag);
+  }
+
+  sweep(now = performance$1.now()) {
+    for (const [cid, reservation] of this.reservations) {
+      if (reservation.expiresAt !== null && reservation.expiresAt <= now) {
+        this.counters.expired++;
+        this.drop(cid);
+      }
+    }
+  }
+
+  close() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.reservations.clear();
+    this.waiting.clear();
+    this.nextIndex.clear();
+  }
+}
+
 const decoder$3 = new TextDecoder();
+
+// The CAPS bits a server offers, from its capabilities option (all of them without a Server).
+const serverCaps = (c, anonymousCids) => (c?.signalResult === false ? 0 : CAPS.SIGNAL_RESULT) |
+  (c?.sender === false ? 0 : CAPS.SENDER) | (c?.rxSkipNotice === false ? 0 : CAPS.RX_SKIP_NOTICE) |
+  (anonymousCids?.caps ?? 0);
 
 // With security.requireEncryption, what a logged-in connection without TLS may not send in plain.
 // PING, PONG, CID_REQ, ECHO and CLOSE carry nothing and stay plain, as clients send them.
 // Boho 2.x (SHA-256 based) login request code, before Boho 3 (Ascon). Answered with AUTH_FAIL.
 const CLASSIC_AUTH_REQ = 0xB1;
 
-const PLAINTEXT_REFUSED = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ,
+const PLAINTEXT_REFUSED = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ,
   IOMsg.UNSUBSCRIBE, IOMsg.CALL, IOMsg.IAM]);
 
 $$1.NB;
@@ -7821,6 +8713,9 @@ class EmptyMap extends Map {
   set() { throw new TypeError('read-only empty map: use RemoteCore.writableRetainSignal()') }
 }
 const NO_RETAINS = new EmptyMap();
+
+// What an anonymous connection needs a place for (see Manager.admitAnonymous).
+const ANONYMOUS_USE = new Set([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.SUBSCRIBE_REQ]);
 
 // No limits: the quota of a connection without a profile (the default, see serverOption.quotas).
 const UNLIMITED_QUOTA = Object.freeze({ maxMessageBytes: null, fanout: null, msgPerSec: null, bytesPerSec: null,
@@ -7879,6 +8774,15 @@ class RemoteCore {
     // larger messages are skipped instead of sent. null: no limit beyond maxPayload.
     this.peerRxLimit = null;
     this.peerRxLimitSkipped = 0;
+    // Capabilities agreed in CID_REQ (CAPS bits); 0 for a client that did not ask.
+    this.caps = 0;
+    this._rxSkipNoticeAt = 0;
+    // Took its anonymous CID back with a resume key: logged in for Boho (it may encrypt), anonymous
+    // for everything else (see isAnonymous, isMember).
+    this.resumed = false;
+    this._resumeTried = false;
+    this.used = false;     // has signaled, subscribed or called
+    this.endReason = null; // why this side closed it, for the connection log (Manager.removeRemote)
 
     this.state;
     this.stateLog = null; // state history, kept only with serverOption.debug.showAuthInfo
@@ -7887,6 +8791,20 @@ class RemoteCore {
   }
 
   static ssid = 1;
+
+  /**
+   * Neither logged in (Boho) nor signed in to an account: counted with its address's anonymous connections.
+   * A resumed anonymous connection is authorized for Boho only and stays anonymous, until it signs in to an
+   * account (uid) as any anonymous connection may.
+   */
+  get isAnonymous() {
+    return !this.uid && (!this.boho?.isAuthorized || this.resumed);
+  }
+
+  /** Logged in with a registered ID. A resumed anonymous connection is authorized for Boho only. */
+  get isMember() {
+    return this.boho?.isAuthorized === true && !this.resumed;
+  }
 
   /** CID retains (tag → message) for reading; an empty read-only Map while there are none. */
   get retain_signal() {
@@ -7932,7 +8850,7 @@ class RemoteCore {
     if (msgType === IOMsg.PING || msgType === IOMsg.PONG) return
     let detail = '';
     try {
-      if ([IOMsg.SIGNAL, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.UNSUBSCRIBE].includes(msgType)) {
+      if ([IOMsg.SIGNAL, IOMsg.SIGNAL_REQ, IOMsg.SIGNAL_E2E, IOMsg.SUBSCRIBE, IOMsg.UNSUBSCRIBE].includes(msgType)) {
         detail = decoder$3.decode(message.subarray(2, 2 + message[1]));
       } else if (msgType === IOMsg.SUBSCRIBE_REQ && message.byteLength >= 5) {
         detail = decoder$3.decode(message.subarray(5, 5 + message.readUInt16BE(3)));
@@ -7948,7 +8866,7 @@ class RemoteCore {
       `${detail ? ' ' + detail : ''} ${message.byteLength}B`);
   }
 
-  // Switches to a server.quotas profile; tell: send it to the client (QUOTA: its maxMessageBytes).
+  // Switches to a server.quotas profile; tell: send it to the client (QUOTA: its message size, rates and retain limits).
   setQuota(name, tell) {
     this.quotaName = name ?? null;
     this.quota = quotaOf(this.manager, this.quotaName);
@@ -7956,30 +8874,47 @@ class RemoteCore {
     // The CongSocket frame ceiling follows maxMessageBytes.
     this.refreshRxFrameLimit?.();
     if (tell) {
-      const packet = Buffer.alloc(5);
+      // u32 LE each, 0: unlimited, in QUOTA_FIELDS order. msgBurst: what the message bucket holds
+      // (one second of messages when the profile names none), so a client can pace itself; bytesBurst
+      // likewise for the byte bucket.
+      const quota = this.quota;
+      const told = {
+        ...quota,
+        msgBurst: quota.msgPerSec == null ? null : Math.max(quota.msgBurst ?? 0, quota.msgPerSec),
+        bytesBurst: quota.bytesPerSec == null ? null : Math.max(quota.bytesBurst ?? 0, quota.bytesPerSec),
+      };
+      const packet = Buffer.alloc(1 + QUOTA_FIELDS.length * 4);
       packet[0] = IOMsg.QUOTA;
-      packet.writeUInt32LE(this.quota.maxMessageBytes ?? 0, 1); // 0: unlimited
+      QUOTA_FIELDS.forEach((key, i) => {
+        const value = told[key];
+        packet.writeUInt32LE(Number.isFinite(value) && value > 0 ? Math.min(Math.floor(value), 0xFFFFFFFF) : 0, 1 + i * 4);
+      });
       this.send(packet);
     }
   }
 
-  // Quota msgPerSec / bytesPerSec: token buckets holding one second. A message larger than the
-  // byte bucket passes when the bucket is full and leaves a debt.
+  // Quota msgPerSec / bytesPerSec: token buckets holding one second, or msgBurst / bytesBurst when
+  // the profile names more. A message larger than the byte bucket passes when the bucket is full and
+  // leaves a debt.
   takeRateTokens(bytes) {
     const { msgPerSec, bytesPerSec } = this.quota;
     if (msgPerSec === null && bytesPerSec === null) return true;
     const now = performance$1.now();
+    // msgBurst: what the message bucket holds (default one second's worth), for a connection that is
+    // slow on average but sends a page's or a start-up's messages at once.
+    const msgBurst = Math.max(this.quota.msgBurst ?? 0, msgPerSec ?? 0);
+    const bytesBurst = Math.max(this.quota.bytesBurst ?? 0, bytesPerSec ?? 0);
     if (this._rateAt === null) {
-      this._msgTokens = msgPerSec ?? 0;
-      this._byteTokens = bytesPerSec ?? 0;
+      this._msgTokens = msgBurst;
+      this._byteTokens = bytesBurst;
     } else {
       const seconds = (now - this._rateAt) / 1000;
-      if (msgPerSec !== null) this._msgTokens = Math.min(msgPerSec, this._msgTokens + seconds * msgPerSec);
-      if (bytesPerSec !== null) this._byteTokens = Math.min(bytesPerSec, this._byteTokens + seconds * bytesPerSec);
+      if (msgPerSec !== null) this._msgTokens = Math.min(msgBurst, this._msgTokens + seconds * msgPerSec);
+      if (bytesPerSec !== null) this._byteTokens = Math.min(bytesBurst, this._byteTokens + seconds * bytesPerSec);
     }
     this._rateAt = now;
     if (msgPerSec !== null && this._msgTokens < 1) { this.rateLimitedBy = 'msgPerSec'; return false; }
-    if (bytesPerSec !== null && this._byteTokens < Math.min(bytes, bytesPerSec)) { this.rateLimitedBy = 'bytesPerSec'; return false; }
+    if (bytesPerSec !== null && this._byteTokens < Math.min(bytes, bytesBurst)) { this.rateLimitedBy = 'bytesPerSec'; return false; }
     if (msgPerSec !== null) this._msgTokens -= 1;
     if (bytesPerSec !== null) this._byteTokens -= bytes;
     return true;
@@ -8003,7 +8938,7 @@ class RemoteCore {
     }
     // All the anonymous connections of one address together (connectionLimits msg/bytesPerAddressPerSec).
     const limitIp = this.socket?._limitIp;
-    if (limitIp !== undefined && !this.boho?.isAuthorized) {
+    if (limitIp !== undefined && this.isAnonymous) {
       const over = this.manager.addressLimiter?.takeRate(limitIp, rxBytes);
       if (over) {
         this.manager.counters.addressRateLimited++;
@@ -8141,7 +9076,16 @@ class RemoteCore {
     if (this._closing || this.state === STATE.CLOSED) return;
 
     this.receiveMonitor(); // rx-data, ping/pong and timeout check
-    if (!this.rxQuotaChecker(message)) return
+    if (!this.rxQuotaChecker(message)) {
+      // A dropped SIGNAL_REQ is still answered (6 bytes for one request). An encrypted one is not
+      // opened, so its sender waits for its timeout.
+      if (isBinary && message[0] === IOMsg.SIGNAL_REQ && message.byteLength >= 3) {
+        const maxMessageBytes = this.quota.maxMessageBytes;
+        this.signalResult(message[1] | message[2] << 8,
+          maxMessageBytes !== null && message.byteLength > maxMessageBytes ? SIGNAL_CODE.TOO_BIG : SIGNAL_CODE.RATE_LIMITED);
+      }
+      return
+    }
 
     const logMessages = this.manager.server?.logMessages;
     let msgType, decoded, encrypted = false;
@@ -8181,6 +9125,17 @@ class RemoteCore {
       }
       if (logMessages) this.logMessage(msgType, message, encrypted);
 
+      // Signals and subscriptions of an anonymous connection need a place among its address's
+      // anonymous connections (connectionLimits.maxAnonymousPerAddress). CID_REQ, calls and logins
+      // do not, so a connection that was refused can still log in.
+      if (ANONYMOUS_USE.has(msgType)) {
+        this.used = true;
+        if (!this._anonymousAdmitted && this.isAnonymous && !this.manager.admitAnonymous(this)) {
+          if (msgType === IOMsg.SUBSCRIBE_REQ && message.byteLength >= 3) this.response(message.readUInt16BE(1), 255);
+          return;
+        }
+      } else if (msgType === IOMsg.CALL) this.used = true;
+
       switch (msgType) {
         case IOMsg.PING:
           // Reply in the IOSignal protocol; browser JS cannot observe WS control PONG.
@@ -8204,9 +9159,18 @@ class RemoteCore {
             const size = (message[1] | message[2] << 8 | message[3] << 16) + message[4] * 0x1000000;
             if (size > 0) this.peerRxLimit = size;
           }
+          // Optional second uint32 LE: the capabilities the client asks for. Answered with what this
+          // server has of them, before CID_RES; a shorter CID_REQ (an older client) gets no SERVER_CAPS.
+          if (message.byteLength >= 9) {
+            const asked = (message[5] | message[6] << 8 | message[7] << 16) + message[8] * 0x1000000;
+            this.caps = (asked & serverCaps(this.manager.server?.capabilities, this.manager.anonymousCids)) >>> 0;
+            this.send(Buffer.from([IOMsg.SERVER_CAPS, this.caps & 0xff, this.caps >>> 8 & 0xff, this.caps >>> 16 & 0xff, this.caps >>> 24]));
+          }
 
           if (!this.cid) {
-            const cid = this.manager.issueAnonymousCid();
+            // A one-byte CID_REQ is an old client. IOSignal Arduino up to 5.0.0 drops a CID of 11 characters
+            // (its check is len < 12 with the type byte) and never gets ready: it gets the short random CID.
+            const cid = this.manager.issueAnonymousCid(message.byteLength >= 5 ? this : null);
             if (!cid) {
               console.log('anonymous CID space exhausted');
               this.close();
@@ -8225,11 +9189,23 @@ class RemoteCore {
           ));
 
           this.setState(STATE.CID_RES);
+          this.manager.connectionLogger?.ready(this, message.byteLength);
+          this.manager.anonymousCids?.sendKey(this);
           break;
 
         case IOMsg.ECHO:
           if( message.byteLength < 30) {      
             this.send(message, isBinary);
+          }
+          break;
+
+        case IOMsg.ENC_MODE:
+          // The client's encMode for what the server sends it. Only from inside an encrypted packet of a
+          // logged-in connection: an injected plain one must not turn encryption off. NO and AUTO only.
+          if (encrypted && this.boho.isAuthorized && message.byteLength >= 2 &&
+              (message[1] === ENC_MODE.NO || message[1] === ENC_MODE.AUTO) &&
+              !(message[1] === ENC_MODE.NO && this.security.requireEncryption)) {
+            this.encMode = message[1];
           }
           break;
 
@@ -8248,8 +9224,29 @@ class RemoteCore {
             if (message.byteLength >= tagLen + 2) {
               let tag = message.subarray(2, 2 + tagLen);
               tag = decoder$3.decode(tag);
-              this.manager.sender(tag, this, message);
+              this.manager.sender(tag, this, message, tagLen);
             }
+          }
+          break;
+
+        // A SIGNAL with a message ID after the type byte; answered with what sender() did.
+        case IOMsg.SIGNAL_REQ:
+          if (!(this.caps & CAPS.SIGNAL_RESULT) || message.byteLength < 3) break;
+          {
+            const mid = message[1] | message[2] << 8;
+            const tagLen = message.byteLength >= 5 ? message[3] : -1;
+            if (tagLen < 0 || message.byteLength < tagLen + 5) {
+              this.signalResult(mid, SIGNAL_CODE.BAD_TAG);
+              break;
+            }
+            const signal = Buffer.allocUnsafe(message.byteLength - 2);
+            signal[0] = IOMsg.SIGNAL;
+            signal.set(message.subarray(3), 1);
+            const tag = decoder$3.decode(signal.subarray(2, 2 + tagLen));
+            const result = this.manager.sender(tag, this, signal, tagLen);
+            if (this._closing) break; // membersOnly closed it
+            if (result?.[0] === 'ok') this.signalResult(mid, SIGNAL_CODE.OK, result[1]);
+            else this.signalResult(mid, result?.[2] ?? SIGNAL_CODE.DENIED);
           }
           break;
 
@@ -8310,8 +9307,9 @@ class RemoteCore {
               if (!req.target || !req.topic) return
               if (this.manager.server.serviceNames.has(req.target)) {
                 this.manager.server.emit(req.target, this, req);
-              } else {
-                // console.log('UnKnown Service call: ', req.target)
+              } else if (Number.isInteger(req.mid)) {
+                // No such service: answered at once, so the caller does not wait for its timeout.
+                this.response(req.mid, STATUS.NOT_FOUND, 'NOT_FOUND');
               }
             }
           } catch (e) {
@@ -8336,6 +9334,19 @@ class RemoteCore {
 
         // client's auth requst
         case mt.BohoMsg.AUTH_REQ:
+          // An ID starting with '?': a client taking its anonymous CID back (AnonymousCid). Never a
+          // registered ID, so it is not a failed login: answered at once and not counted, and the
+          // client asks for a new CID on this connection. One attempt per connection.
+          if (message.byteLength >= 2 && message[1] === RESUME_ID_MARK) {
+            const tried = this._resumeTried;
+            this._resumeTried = true;
+            const usable = !tried && !this.boho.isAuthorized &&
+              [STATE.SERVER_READY, STATE.AUTH_FAIL].includes(this.state) && this.checkAuthChallenge();
+            if (this._closing) return
+            if (usable && this.manager.anonymousCids?.tryResume(this, message)) this.setState(STATE.AUTH_RES);
+            else this.send(Buffer.from([mt.BohoMsg.AUTH_FAIL]));
+            return
+          }
           // No login on this server: say so, or the client would wait in auth_req forever.
           if (!this.manager.authManager) {
             this.send(Buffer.from([mt.BohoMsg.AUTH_FAIL]));
@@ -8388,6 +9399,12 @@ class RemoteCore {
 
   }
 
+
+  // SIGNAL_RES: [type][mid u16 LE][code u8][count u16 LE]. count stops at 65535.
+  signalResult(mid, code, count = 0) {
+    const n = Math.min(count, 0xffff);
+    this.send_enc_mode(Buffer.from([IOMsg.SIGNAL_RES, mid & 0xff, mid >>> 8 & 0xff, code, n & 0xff, n >>> 8]));
+  }
 
   response(msgId, statusCode, body) {
     // console.log('response body', body)
@@ -8531,6 +9548,8 @@ function checkLoginId(id) {
   if (typeof id !== 'string' || !id || new TextEncoder().encode(id).byteLength > 8) {
     throw new RangeError(`login ID must be 1-8 bytes: ${typeof id === 'string' ? id : typeof id}`)
   }
+  // '?' starts an anonymous CID's resume ID (server/AnonymousCid.js).
+  if (id[0] === '?') throw new RangeError(`login ID must not start with '?': ${id}`)
   return id
 }
 
@@ -8625,6 +9644,7 @@ class Remote extends RemoteCore {
 
 
     if (this.socketType === 'websocket') {
+      this.refreshRxFrameLimit();
       if (serverOption.debug.slow) {
         socket.on("message", this.onTimeDelayMessage.bind(this));
       } else {
@@ -8691,6 +9711,7 @@ class Remote extends RemoteCore {
         this.manager.attackLogger.log(attackMsg);
       }
 
+      this.endReason ??= 'bad_packet';
       this.close(true);
     }
   }
@@ -8706,8 +9727,16 @@ class Remote extends RemoteCore {
   }
 
   // Called after the quota changes (e.g. on successful auth).
+  // WebSocket: the ws receiver would otherwise buffer a message up to the Server's maxPayload before
+  // rxQuotaChecker sees it. Its own ceiling is twice the quota's, so a message a little over the
+  // quota is still answered OVER_SIZE; a larger one closes the socket (1009) without being buffered.
   refreshRxFrameLimit() {
     if (this.congRx) this.congRx.maxFrameSize = this.rxFrameLimit();
+    const receiver = this.socket?._receiver;
+    if (receiver && typeof receiver._maxPayload === 'number') {
+      const maxPayload = this.manager.server?.maxPayload ?? serverOption.maxPayload;
+      receiver._maxPayload = Math.min(maxPayload, this.rxFrameLimit() * 2);
+    }
   }
 
   // The frame was skipped unbuffered; same response as rxQuotaChecker, except that a
@@ -8716,6 +9745,7 @@ class Remote extends RemoteCore {
     if (this._closing) return;
     if (!this.cid) {
       this.manager.attackLogger?.log(`> ${this.ssid} ${this.ip} OVERSIZE ${payloadSize}`);
+      this.endReason ??= 'bad_packet';
       this.close(true);
       return;
     }
@@ -8772,13 +9802,20 @@ class Remote extends RemoteCore {
     }
   }
 
+  // Bytes written to the socket that the peer has not taken yet.
+  queuedBytes() {
+    return this.socket.bufferedAmount ?? this.socket.writableLength ?? 0;
+  }
+
   // A peer that stops reading would otherwise grow its send queue without limit.
   recordTxQueue() {
     const queued = this.socket.bufferedAmount ?? this.socket.writableLength ?? 0;
     if (queued > this.txQueuePeakBytes) this.txQueuePeakBytes = queued;
-    const limit = this.manager.server?.maxBufferedBytes ?? serverOption.maxBufferedBytes;
+    const limit = this.quota?.maxBufferedBytes ?? this.manager.server?.maxBufferedBytes ?? serverOption.maxBufferedBytes;
     if (queued > limit) {
       console.log(`slow peer #${this.ssid} cid:${this.cid} has ${queued} unsent bytes: closing`);
+      if (!this._closing) this.manager.counters.slowPeerClosed++;
+      this.endReason ??= 'slow_peer';
       this.close(true);
     }
   }
@@ -8791,6 +9828,15 @@ class Remote extends RemoteCore {
     if (this.peerRxLimit !== null && message.byteLength > this.peerRxLimit) {
       this.peerRxLimitSkipped++;
       this.manager.counters.peerRxLimitSkipped++;
+      // Told to a client that asked (CAPS.RX_SKIP_NOTICE): [RX_SKIPPED][size u32 LE], once in 10 s.
+      if (this.caps & CAPS.RX_SKIP_NOTICE) {
+        const now = performance$1.now();
+        if (!this._rxSkipNoticeAt || now - this._rxSkipNoticeAt >= 10000) {
+          this._rxSkipNoticeAt = now;
+          const size = message.byteLength;
+          this.send(Buffer.from([IOMsg.RX_SKIPPED, size & 0xff, size >>> 8 & 0xff, size >>> 16 & 0xff, size >>> 24 & 0xff]));
+        }
+      }
       return;
     }
     // console.log(`<-S [${IOMsg[ message[0]]}]`)
@@ -8829,6 +9875,8 @@ class Remote extends RemoteCore {
 }
 
 const MIB$1 = 1024 * 1024;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const EXPIRE_CHECK_MS = 60 * 60 * 1000;
 const RETRY_MS = 60 * 1000; // after a write error, lines are dropped this long before trying again
 
 /**
@@ -8839,16 +9887,25 @@ const RETRY_MS = 60 * 1000; // after a write error, lines are dropped this long 
  * files) and a new file is started. maxBytes 0 turns rotation off. Another process may rotate the
  * same path (or logrotate may move it): the logger then reopens the path instead of rotating again.
  * With logrotate, `copytruncate` also works (writes append at the current end).
+ *
+ * maxDays: no line is kept longer than this. The file is also rotated every maxDays / (keep + 1) days, and
+ * an old file is deleted before its first line gets too old. Checked once an hour while the logger is used
+ * (expire()); 0 keeps files until keep pushes them out.
  */
 class FileLogger {
   /**
    * @param {string} path
-   * @param {{ maxBytes?: number, keep?: number }} [options] defaults: 10 MiB, 5 old files
+   * @param {{ maxBytes?: number, keep?: number, maxDays?: number, mode?: number }} [options] defaults: 10 MiB,
+   *   5 old files, no age limit; mode: permissions of a new file (default by umask)
    */
-  constructor(path, { maxBytes = 10 * MIB$1, keep = 5 } = {}) {
+  constructor(path, { maxBytes = 10 * MIB$1, keep = 5, maxDays = 0, mode = 0o666 } = {}) {
     this.path = path;
     this.maxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
     this.keep = Number.isInteger(keep) && keep > 0 ? keep : 1;
+    this.maxAgeMs = Number.isFinite(maxDays) && maxDays > 0 ? maxDays * DAY_MS : 0;
+    this.mode = mode;
+    this.startedAt = 0;  // when the current file was made
+    this.expireAt = 0;   // when to look at the files' age again
     this.file = -1;      // file descriptor; -1 while closed
     this.ino = 0;
     this.size = 0;       // bytes in the file, as far as this logger knows
@@ -8859,10 +9916,11 @@ class FileLogger {
 
   #open() {
     try {
-      this.file = fs.openSync(this.path, 'a');
+      this.file = fs.openSync(this.path, 'a', this.mode);
       const stat = fs.fstatSync(this.file);
       this.ino = stat.ino;
       this.size = stat.size;
+      this.startedAt = stat.birthtimeMs > 0 ? stat.birthtimeMs : Date.now(); // 0: the file system does not tell
       return true
     } catch (error) {
       this.file = -1;
@@ -8895,6 +9953,10 @@ class FileLogger {
       this.size = stat.size;
       return
     }
+    this.#rotate();
+  }
+
+  #rotate() {
     this.#closeFile();
     try {
       for (let i = this.keep - 1; i >= 1; i--) {
@@ -8905,6 +9967,23 @@ class FileLogger {
       console.error(`FileLogger ${this.path}: rotation failed: ${error?.code ?? error?.message ?? error}`);
     }
     this.#open();
+  }
+
+  /** maxDays: rotates a current file that is old enough and deletes old files that are too old. */
+  expire(now = Date.now()) {
+    if (!this.maxAgeMs || now < this.expireAt) return
+    this.expireAt = now + EXPIRE_CHECK_MS;
+    const period = this.maxAgeMs / (this.keep + 1);
+    if (this.file >= 0 && this.size > 0 && now - this.startedAt >= period) this.#rotate();
+    // An old file's first line is up to one period older than its last write.
+    for (let i = 1; i <= this.keep; i++) {
+      const old = `${this.path}.${i}`;
+      try {
+        if (now - fs.statSync(old).mtimeMs >= this.maxAgeMs - period - EXPIRE_CHECK_MS) fs.unlinkSync(old);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') console.error(`FileLogger ${old}: ${error?.code ?? error?.message ?? error}`);
+      }
+    }
   }
 
   /** Appends one line (a newline is added). Returns false when the line was dropped. */
@@ -8918,6 +9997,7 @@ class FileLogger {
     if (this.file < 0) { this.dropped++; return false }
     const bytes = Buffer.byteLength(text);
     try {
+      this.expire();
       this.#rotateIfNeeded(bytes);
       if (this.file < 0) { this.dropped++; return false }
       if (this.dropped) {
@@ -8971,6 +10051,68 @@ class JsonLinesLogger extends FileLogger {
   }
 }
 
+/**
+ * The connection log (serverOption.fileLogger.connection), JSON Lines. Every record has run (changes
+ * when the server starts again, as ssid then starts at 1), ssid, ip, transport and cid.
+ *   ready   the connection got its CID, or another one by logging in: login ('anonymous', 'resumed' or
+ *           the role), cidReq (bytes of CID_REQ: 1 an old client, 5 with a receive size, 9 with
+ *           capabilities), rxLimit and site (a browser's Origin host) when there are
+ *   silent  silentMs after its CID it has not signaled, subscribed or called: a client that could not
+ *           take the CID, or one that only waits for direct messages
+ *   close   seconds it lasted, rx and tx (messages, heartbeats included), subs, used, reason
+ * A connection that never got a CID has only 'close', with cid ''. Never a key, a tag or a payload.
+ */
+class ConnectionLog extends JsonLinesLogger {
+  constructor(path, options = {}) {
+    super(path, { mode: 0o600, ...options });
+    this.run = randomBytes(4).toString('hex');
+    this.silentMs = options.silentMs ?? 60 * 1000;
+    this.waiting = new Map(); // remote -> when to look; the same delay for all, so in time order
+    this.timer = setInterval(() => this.sweep(), Math.min(10 * 1000, Math.max(20, this.silentMs / 4)));
+    this.timer.unref?.();
+  }
+
+  #of(remote) {
+    return { run: this.run, ssid: remote.ssid, ip: remote.ip, transport: remote.socketType === 'websocket' ? 'websocket' : 'tcp', cid: remote.cid }
+  }
+
+  ready(remote, cidReq) {
+    if (remote._loggedCid === remote.cid) return // asked again
+    remote._loggedCid = remote.cid;
+    this.write({
+      event: 'ready', ...this.#of(remote), login: remote.resumed ? 'resumed' : remote.isMember ? remote.role : 'anonymous', cidReq,
+      ...(remote.peerRxLimit !== null && { rxLimit: remote.peerRxLimit }), ...(remote.site && { site: remote.site })
+    });
+    this.waiting.delete(remote); // a new CID on the same connection: to the end of the line
+    if (!remote.used && this.timer) this.waiting.set(remote, Date.now() + this.silentMs);
+  }
+
+  sweep(now = Date.now()) {
+    this.expire(now);
+    for (const [remote, at] of this.waiting) {
+      if (at > now) break
+      this.waiting.delete(remote);
+      if (!remote.used && !remote._closing) this.write({ event: 'silent', ...this.#of(remote) });
+    }
+  }
+
+  closed(remote, reason) {
+    this.waiting.delete(remote);
+    this.write({
+      event: 'close', ...this.#of(remote), seconds: Math.round((Date.now() - remote.socket.openTime) / 1000),
+      rx: remote.socket.rxCounter, tx: remote.socket.txCounter, subs: remote.channels.size, used: remote.used,
+      reason: String(reason).replace(/[^\x20-\x7e]/g, '?').slice(0, 80)
+    });
+  }
+
+  /** Ends the silent checks. Lines of connections that close later are still written. */
+  stop() {
+    clearInterval(this.timer);
+    this.timer = null;
+    this.waiting.clear();
+  }
+}
+
 const KIB = 1024, MIB = 1024 * 1024;
 
 function bytes(n) {
@@ -8996,7 +10138,7 @@ class Metrics {
     const manager = this.manager;
     let authenticated = 0, websocket = 0;
     for (const remote of manager.remotes) {
-      if (remote.boho.isAuthorized) authenticated++;
+      if (remote.boho.isAuthorized && !remote.resumed) authenticated++;
       if (remote.socketType === 'websocket') websocket++;
     }
     const total = manager.remotes.size;
@@ -9108,7 +10250,7 @@ class Metrics {
           nick: remote.nick,
           ssid: remote.ssid,
           isSecure: remote.TLS,
-          isAuth: remote.boho.isAuthorized,
+          isAuth: remote.boho.isAuthorized && !remote.resumed,
           encMode: ENC_MODE[remote.encMode]
         }
       } else if (mode == 4) {
@@ -9132,7 +10274,8 @@ class Metrics {
 // ' | limited rate 3 addr 0 deliv 12 subs 0 fanout 0 oversize 0 notices 2' when any of them grew since the
 // previous logStats line, else ''. The first line counts from the start.
 const LIMITED = [['rate', 'rateLimited'], ['addr', 'addressRateLimited'], ['deliv', 'deliveriesLimited'],
-  ['subs', 'subscriptionsRejected'], ['fanout', 'quotaExcluded'], ['oversize', 'oversizeRejected'], ['notices', 'quotaNotices']];
+  ['subs', 'subscriptionsRejected'], ['fanout', 'quotaExcluded'], ['oversize', 'oversizeRejected'], ['notices', 'quotaNotices'],
+  ['retain', 'retainRefused'], ['anon', 'anonymousRefused']];
 function limitedText(counters, previous) {
   const grown = LIMITED.map(([label, key]) => [label, (counters[key] ?? 0) - (previous?.[key] ?? 0)]);
   return grown.some(([, n]) => n > 0) ? ' | limited ' + grown.map(([label, n]) => `${label} ${n}`).join(' ') : ''
@@ -9270,7 +10413,7 @@ function deliveryAllowed(target, sender) {
   const policy = target.rxPolicy;
   if (!policy) return true
   if (sender === target) return true
-  const authorized = sender.boho?.isAuthorized === true;
+  const authorized = sender.boho?.isAuthorized === true && !sender.resumed;
   const uid = typeof sender.uid === 'string' && sender.uid ? sender.uid : null;
   if (uid === policy.owner) return true
   if (authorized && sender.role === 'admin') return true
@@ -9606,7 +10749,7 @@ class Host extends require$$0$3 {
 
   // The server's view of a sender; reused while nothing in it changes.
   static from(remote) {
-    const authorized = remote.boho?.isAuthorized === true;
+    const authorized = remote.boho?.isAuthorized === true && !remote.resumed;
     const f = remote._hostFrom;
     if (f && f.cid === remote.cid && f.uid === remote.uid && f.role === remote.role &&
         f.nick === remote.nick && f.authorized === authorized) return f
@@ -9670,14 +10813,16 @@ class Host extends require$$0$3 {
 
 const MAX_ADDRESSES = 10000; // tracked public addresses; past windows are forgotten first
 
-const LIMIT_KEYS = ['newPerAddressPerMin', 'failedPerAddressPerMin', 'maxPerAddress', 'windowMs', 'msgPerAddressPerSec', 'bytesPerAddressPerSec'];
+const LIMIT_KEYS = ['newPerAddressPerMin', 'failedPerAddressPerMin', 'maxPerAddress', 'windowMs', 'msgPerAddressPerSec', 'bytesPerAddressPerSec',
+  'msgBurstPerAddress', 'maxAnonymousPerAddress', 'anonymousPenaltyCount', 'anonymousPenaltyMs'];
 
 /**
  * Checks a limits object ({ newPerAddressPerMin, failedPerAddressPerMin, maxPerAddress, windowMs,
  * exempt }) and returns a copy. A count of 0 turns that limit off; windowMs is at least 1000.
  */
 function connectionLimits(given, defaults) {
-  if (given === false) return { ...defaults, newPerAddressPerMin: 0, failedPerAddressPerMin: 0, maxPerAddress: 0, msgPerAddressPerSec: 0, bytesPerAddressPerSec: 0, exempt: [] }
+  if (given === false) return { ...defaults, newPerAddressPerMin: 0, failedPerAddressPerMin: 0, maxPerAddress: 0, msgPerAddressPerSec: 0, bytesPerAddressPerSec: 0,
+    maxAnonymousPerAddress: 0, anonymousPenaltyCount: 0, exempt: [] }
   if (given !== undefined && (given === null || typeof given !== 'object')) {
     throw new TypeError('connectionLimits must be an object or false')
   }
@@ -9713,7 +10858,7 @@ function connectionLimits(given, defaults) {
 class AddressLimiter {
   /**
    * @param {() => object} getLimits returns the limits in force (see connectionLimits)
-   * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open', count: number, ms: number) => any }} [options]
+   * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open' | 'anonymous' | 'penalty', count: number, ms: number) => any }} [options]
    *   onLimit: called once when an address starts being limited (ms: for how long; 0 for 'open').
    */
   constructor(getLimits, { onLimit } = {}) {
@@ -9722,18 +10867,51 @@ class AddressLimiter {
     this.addresses = new Map(); // ip -> { since, created, failed, open, until, reason }
     this.refused = { new: 0, failed: 0, open: 0 }; // cumulative
     this.rateLimited = 0; // messages dropped by msgPerAddressPerSec / bytesPerAddressPerSec (takeRate)
+    this.penalties = 0;   // anonymous penalties started (cumulative)
   }
 
   #exempt(ip, limits) {
     return typeof ip !== 'string' || !ip || isPrivateIP(ip) || limits.exempt.includes(ip)
   }
 
+  /** An address that is never counted: loopback, private, or in connectionLimits.exempt. */
+  exempt(ip) {
+    return this.#exempt(ip, this.getLimits())
+  }
+
+  /**
+   * The anonymous connections of ip went over their shared rate. Each second in which that happens
+   * counts once; anonymousPenaltyCount of them within windowMs start a penalty of anonymousPenaltyMs,
+   * during which the address gets no new anonymous connection (see penalized). Returns true when the
+   * penalty starts now.
+   */
+  #noteOver(ip, entry, limits, now) {
+    const count = limits.anonymousPenaltyCount || 0;
+    if (!count) return false
+    if (entry.penaltyUntil > now) return false
+    const second = Math.floor(now / 1000);
+    entry.overSeconds = (entry.overSeconds ?? []).filter(s => (second - s) * 1000 < limits.windowMs);
+    if (entry.overSeconds.at(-1) === second) return false
+    entry.overSeconds.push(second);
+    if (entry.overSeconds.length < count) return false
+    entry.overSeconds = [];
+    entry.penaltyUntil = now + limits.anonymousPenaltyMs;
+    this.penalties++;
+    this.#notify(ip, 'penalty', count, limits.anonymousPenaltyMs);
+    return true
+  }
+
+  /** Is ip under an anonymous penalty now? Kept while the address has open connections. */
+  penalized(ip, now = Date.now()) {
+    return (this.addresses.get(ip)?.penaltyUntil ?? 0) > now
+  }
+
   // The entry of an address, its window renewed when it has passed (open connections stay counted).
   #entry(ip, limits, now, create) {
     let entry = this.addresses.get(ip);
     if (entry && now - entry.since >= limits.windowMs) {
-      if (!entry.open) { this.addresses.delete(ip); entry = undefined; }
-      else Object.assign(entry, { since: now, created: 0, failed: 0, until: 0, reason: null, openNoted: false });
+      if (!entry.open && !(entry.penaltyUntil > now)) { this.addresses.delete(ip); entry = undefined; }
+      else Object.assign(entry, { since: now, created: 0, failed: 0, until: 0, reason: null, openNoted: false, anonymousNoted: false });
     }
     if (!entry && create) {
       if (this.addresses.size >= MAX_ADDRESSES) this.#prune(limits, now);
@@ -9744,7 +10922,7 @@ class AddressLimiter {
   }
 
   #prune(limits, now) {
-    for (const [ip, e] of this.addresses) if (!e.open && now - e.since >= limits.windowMs) this.addresses.delete(ip);
+    for (const [ip, e] of this.addresses) if (!e.open && now - e.since >= limits.windowMs && !(e.penaltyUntil > now)) this.addresses.delete(ip);
     if (this.addresses.size >= MAX_ADDRESSES) for (const [ip, e] of this.addresses) if (!e.open) this.addresses.delete(ip);
   }
 
@@ -9820,27 +10998,36 @@ class AddressLimiter {
    * it may pass, else the limit it went over ('msgPerAddressPerSec' | 'bytesPerAddressPerSec'). Token
    * buckets holding one second, kept on the address's entry while it has open connections.
    */
-  takeRate(ip, bytes, now = performance$1.now()) {
+  takeRate(ip, bytes, now = performance$1.now(), wallNow = Date.now()) {
     const limits = this.getLimits();
     const msgLimit = limits.msgPerAddressPerSec || 0;
     const byteLimit = limits.bytesPerAddressPerSec || 0;
     if ((!msgLimit && !byteLimit) || this.#exempt(ip, limits)) return null
     const entry = this.addresses.get(ip);
     if (!entry) return null
+    const msgBurst = Math.max(limits.msgBurstPerAddress || 0, msgLimit); // what the message bucket holds
     if (entry.rateAt === undefined) {
-      entry.msgTokens = msgLimit;
+      entry.msgTokens = msgBurst;
       entry.byteTokens = byteLimit;
     } else {
       const seconds = Math.max(0, now - entry.rateAt) / 1000;
-      if (msgLimit) entry.msgTokens = Math.min(msgLimit, entry.msgTokens + seconds * msgLimit);
+      if (msgLimit) entry.msgTokens = Math.min(msgBurst, entry.msgTokens + seconds * msgLimit);
       if (byteLimit) entry.byteTokens = Math.min(byteLimit, entry.byteTokens + seconds * byteLimit);
     }
     entry.rateAt = now;
-    if (msgLimit && entry.msgTokens < 1) { this.rateLimited++; return 'msgPerAddressPerSec' }
-    if (byteLimit && entry.byteTokens < Math.min(bytes, byteLimit)) { this.rateLimited++; return 'bytesPerAddressPerSec' }
+    if (msgLimit && entry.msgTokens < 1) { this.rateLimited++; this.#noteOver(ip, entry, limits, wallNow); return 'msgPerAddressPerSec' }
+    if (byteLimit && entry.byteTokens < Math.min(bytes, byteLimit)) { this.rateLimited++; this.#noteOver(ip, entry, limits, wallNow); return 'bytesPerAddressPerSec' }
     if (msgLimit) entry.msgTokens -= 1;
     if (byteLimit) entry.byteTokens -= bytes;
     return null
+  }
+
+  /** Calls onLimit('anonymous') once per window for an address at maxAnonymousPerAddress. */
+  noteAnonymousFull(ip, count) {
+    const entry = this.addresses.get(ip);
+    if (!entry || entry.anonymousNoted) return
+    entry.anonymousNoted = true;
+    this.#notify(ip, 'anonymous', count, 0);
   }
 
   /** Open connections counted for an address (0 for an exempt one). */
@@ -9855,8 +11042,12 @@ const ANONYMOUS_CID_ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 const encoder = new TextEncoder();
 const decoder$1 = new TextDecoder();
 
-// count < limit, where a null limit is unlimited.
+// count < limit and count <= limit, where a null limit is unlimited.
 const below = (count, limit) => limit === null || count < limit;
+const atMost = (count, limit) => limit === null || count <= limit;
+
+// Retained values counted for no class or group: a host's, and a login's without an account budget.
+const NO_SCOPE = Object.freeze({ anonymous: false, groupKey: null });
 
 class Manager {
 
@@ -9881,7 +11072,18 @@ class Manager {
       hostInbound: 0,        // client signals handed to a host (server.host)
       hostRejected: 0,       // signals to a host tag that were not handed over (E2E, malformed payload)
       hostDenied: 0,         // client signals to a tag a host owns, dropped
-      connectionsRefused: 0 }; // connections closed when accepted: over a per-address limit
+      connectionsRefused: 0, // connections closed when accepted: over a per-address limit
+      retainRefused: 0,       // retained values not stored: over a budget (the signal itself was delivered)
+      retainSharedRefused: 0, // of those, by a shared budget (address, account, anonymous share, server)
+      anonymousRefused: 0,    // anonymous connections not let in: maxAnonymousPerAddress or a penalty
+      // Measured only: both rise first when a broker is
+      // over what it can run (a late event loop misses pongs; a backed-up network fills send queues).
+      heartbeatClosed: 0,     // connections closed for no pong within the heartbeat period and grace
+      slowPeerClosed: 0,      // connections closed for more unsent bytes than maxBufferedBytes
+      coalesceHeld: 0,        // retained signals held back for a slow subscriber (slowPeer.coalesceBytes)
+      coalesceReplaced: 0 };  // of those, never sent: a newer value of the same tag replaced them
+    this.slowPeers = new Set(); // connections with held signals
+    this.slowPeerTimer = null;
 
     // Per-address connection limits: the Server's (adjustable there), else the defaults.
     const defaultLimits = connectionLimits(undefined, serverOption.connectionLimits);
@@ -9891,9 +11093,9 @@ class Manager {
 
     this.authManager = authManager;
 
-    this.connectionLogger;
+    this.connectionLogger = null;
     if (serverOption.fileLogger.connection.use) {
-      this.connectionLogger = new FileLogger(serverOption.fileLogger.connection.path, serverOption.fileLogger.connection);
+      this.connectionLogger = new ConnectionLog(serverOption.fileLogger.connection.path, serverOption.fileLogger.connection);
       // console.log('Manager: begin file logger [connection]')
     }
 
@@ -9905,12 +11107,18 @@ class Manager {
 
     this.remotes = new Set();         // total remotes
     this.cid2remote = new Map();      // key: cid -> value: remote
+    // Address CIDs and resume (server option anonymousCid); null with the default random CIDs.
+    this.anonymousCids = server?.anonymousCid?.mode === 'address' ? new AnonymousCid(this, server.anonymousCid) : null;
     this.accountConnectionCounts = new Map(); // uid -> authenticated connections
     this.retain_messages = new Map();  // key: tag, data: signalMessage
     this.retain_owner = new Map();     // key: channel retain tag -> its owner record (see retainOwner)
     this.retainOwners = new Map();     // key: 'cid:<cid>' | 'conn:<ssid>' | 'net:<HOME_CHANNEL>' -> owner
     this.retainExpiry = new Map();     // key: channel retain tag in a grace pool -> expiry time
     this.retainBytes = 0;              // all retained messages, channel and CID
+    this.retainAnonymousBytes = 0;     // of those, written by anonymous connections
+    this.retainAnonymousChannelTags = 0;
+    this.retainGroups = new Map();     // 'ip:<address>' | 'uid:<account>' -> { bytes, channelTags }
+    this.addressRemotes = new Map();   // counted public address -> its connections (admitAnonymous)
     this.channel_map = new Map();      // key: channelName -> value: < remote : Set >
     this.hosts = new HostTable();      // tags claimed by server.host() hosts
     this.CHANNEL_PREFIX = 'CH:';
@@ -9972,7 +11180,7 @@ class Manager {
    */
   setDeliveryPolicy(cid, policy) {
     const remote = this.cid2remote.get(cid);
-    if (!remote?.boho.isAuthorized || !remote.ownerUid) return false
+    if (!remote?.isMember || !remote.ownerUid) return false
     normalizeDeliveryPolicy(policy);
     remote.rxPolicy = compileDeliveryPolicy(policy, remote.ownerUid, this.server?.deliveryPolicy ?? null);
     return true
@@ -9987,7 +11195,7 @@ class Manager {
   deliveryDenied(device, other, kind) {
     this.counters.policyDenied++;
     if (!this.server?.listenerCount?.('delivery:denied')) return
-    const authenticated = other.boho?.isAuthorized === true;
+    const authenticated = other.boho?.isAuthorized === true && !other.resumed;
     this.server.emit('delivery:denied', {
       kind, cid: device.cid, did: device.did, owner: device.ownerUid,
       other: { cid: authenticated ? other.cid : null, uid: other.uid || null, ip: other.ip ?? null, authenticated },
@@ -10011,7 +11219,11 @@ class Manager {
     for (const [remote, deadline] of this.heartbeatPending) {
       if (deadline > now) break;
       this.heartbeatPending.delete(remote);
-      if (!remote._closing && remote.socket.isAlive === false) remote.close(true);
+      if (!remote._closing && remote.socket.isAlive === false) {
+        this.counters.heartbeatClosed++;
+        remote.endReason ??= 'heartbeat';
+        remote.close(true);
+      }
     }
     // The single timer schedules its next tick after this work; missed groups are not replayed.
     const group = this.pingGroups[this.pingGroupCursor];
@@ -10024,6 +11236,7 @@ class Manager {
         remote.ping();
       } catch {
         this.heartbeatPending.delete(remote);
+        remote.endReason ??= 'ping_failed';
         remote.close(true);
       }
     }
@@ -10036,11 +11249,54 @@ class Manager {
     return false;
   }
 
+  /**
+   * An anonymous connection is about to signal or subscribe for the first time: true when its
+   * address has a place for it (it then counts until it logs in or closes). Otherwise it is told once
+   * (quota_exceeded), what it sends is dropped, and it is closed after auth.failCloseMs unless it has
+   * logged in by then: closing at once would only make it reconnect at once.
+   */
+  admitAnonymous(remote) {
+    const ip = remote.socket?._limitIp;
+    const limits = this.server?.connectionLimits ?? serverOption.connectionLimits;
+    const max = limits.maxAnonymousPerAddress || 0;
+    if (ip === undefined || this.addressLimiter.exempt(ip)) return remote._anonymousAdmitted = true
+    let kind = this.addressLimiter.penalized(ip) ? 'anonymousPenalty' : null;
+    if (!kind && max) {
+      let count = 0;
+      for (const other of this.addressRemotes.get(ip) ?? []) {
+        if (other._anonymousAdmitted && !other._closing && other.isAnonymous) count++;
+      }
+      if (count >= max) {
+        kind = 'maxAnonymousPerAddress';
+        this.addressLimiter.noteAnonymousFull(ip, count);
+      }
+    }
+    if (!kind) return remote._anonymousAdmitted = true
+    if (!remote._anonymousRefused) {
+      remote._anonymousRefused = true;
+      this.counters.anonymousRefused++;
+      remote.noticeQuota?.(kind, kind === 'maxAnonymousPerAddress' ? max : null);
+      const ms = serverOption.auth.failCloseMs;
+      if (ms > 0) {
+        remote._anonymousRefusedTimer = setTimeout(() => {
+          if (remote._closing || !remote.isAnonymous) return
+          remote.endReason ??= kind;
+          remote.close();
+        }, ms);
+        remote._anonymousRefusedTimer.unref?.();
+      }
+    }
+    return false
+  }
+
   // Logged once when an address starts being limited, never per refused connection.
   onAddressLimit(ip, reason, count, ms) {
     const limits = this.server?.connectionLimits ?? serverOption.connectionLimits;
-    const what = { new: 'new connections', failed: 'connections that ended without a CID', open: 'open connections' }[reason];
-    const text = reason === 'open'
+    const what = { new: 'new connections', failed: 'connections that ended without a CID', open: 'open connections',
+      anonymous: 'anonymous connections' }[reason];
+    const text = reason === 'penalty'
+      ? `[conn] ${ip} anonymous penalty for ${Math.round(ms / 1000)}s: over its anonymous rate in ${count} seconds of ${Math.round(limits.windowMs / 1000)}s`
+      : reason === 'open' || reason === 'anonymous'
       ? `[conn] ${ip} has ${count} ${what}: new ones refused`
       : `[conn] ${ip} limited for ${Math.round(ms / 1000)}s: ${count} ${what} in ${Math.round(limits.windowMs / 1000)}s`;
     console.log(text);
@@ -10051,6 +11307,12 @@ class Manager {
     socket.isAlive = true;
     let remote = new Remote(socket, req, this);
     this.remotes.add(remote);
+    const limitIp = socket._limitIp;
+    if (limitIp !== undefined && !this.addressLimiter.exempt(limitIp)) {
+      let set = this.addressRemotes.get(limitIp);
+      if (!set) this.addressRemotes.set(limitIp, set = new Set());
+      set.add(remote);
+    }
     remote.pingGroup = this.nextPingGroup;
     this.pingGroups[remote.pingGroup].add(remote);
     this.nextPingGroup = (this.nextPingGroup + 1) % this.pingGroups.length;
@@ -10058,29 +11320,44 @@ class Manager {
     remote.send( Buffer.from([ IOMsg.SERVER_READY]) );
     remote.setState(STATE.SERVER_READY);
     this.lastSSID = remote.ssid;
-    let connectionInfo = `+ IP:${remote.ip} #${remote.ssid} ${socket.socketType === 'websocket' ? "WS" : "CS"} `;
-    // console.log( connectionInfo)
-    if (this.connectionLogger) this.connectionLogger.log(connectionInfo);
   };
 
 
+  /**
+   * Another connection takes over this one's CID (a duplicate login, a resume): it is closed and leaves
+   * its channels now. Its socket may end much later (a network that went silent sends no close), and
+   * presence watchers would then hear '-cid' after the new connection's '+cid'.
+   */
+  replaceRemote(old) {
+    old.endReason ??= 'replaced';
+    if (!old._closing) old.close();
+    this.unsubscribe([''], old);
+  }
+
   removeRemote(remote) {
 
+    // For the connection log and the monitor: why this side closed it, or 'peer' (it closed, or its network was lost).
+    const reason = remote.endReason ?? (remote.securityFailure ? 'security ' + remote.securityFailure
+      : remote.closeReason ? 'client ' + remote.closeReason
+      : !remote._closing ? 'peer' : remote.state === STATE.AUTH_FAIL ? 'auth_failed' : 'server');
+    remote.endReason = reason;
     remote._closing = true;
     // A connection accepted through admitConnection: counted out; one that never got a CID (a
     // refused login, a Boho 2.x or broken client) counts as failed for its address.
+    clearTimeout(remote._anonymousRefusedTimer);
     const limitIp = remote.socket?._limitIp;
     if (limitIp !== undefined) {
-      remote.socket._limitIp = undefined;
-      this.addressLimiter.closed(limitIp, !remote.cid);
+      const set = this.addressRemotes.get(limitIp);
+      if (set?.delete(remote) && set.size === 0) this.addressRemotes.delete(limitIp);
     }
     this.removeAccountConnection(remote);
     this.pingGroups[remote.pingGroup]?.delete(remote);
     this.heartbeatPending.delete(remote);
+    remote._pending?.clear();
+    this.slowPeers.delete(remote);
     remote.setState(STATE.CLOSED);
 
-    let remoteInfo = `- IP:${remote.ip} #${remote.ssid} cid:${remote.cid} ${remote?.socket.socketType === 'websocket' ? "WS" : "CS"} `;
-    if (this.connectionLogger) this.connectionLogger.log(remoteInfo);
+    this.connectionLogger?.closed(remote, reason);
     // A replaced duplicate login no longer owns its CID; the new connection is still online.
     const cidOwner = this.cid2remote.get(remote.cid);
     const ownsCid = !remote.cid || !cidOwner || cidOwner === remote;
@@ -10097,6 +11374,7 @@ class Manager {
         // console.log(`-- channel [ ${ch} ] removes subscriber id: ${remote.cid} `)
         remotes.delete(remote);
         if (remotes.size == 0) this.channel_map.delete(ch);
+        this.presenceChange(ch, remote, '-');
       }
     }
 
@@ -10106,7 +11384,10 @@ class Manager {
     // connection's move to its network's grace pool and expire there.
     this.orphanChannelRetains(remote);
 
-    if (remote.boho.isAuthorized) ; else {
+    // A reserved anonymous CID (resume) keeps the subscribers of its tags while it may come back;
+    // the reservation removes those channels when it ends.
+    const reserved = this.anonymousCids?.release(remote, remote.retain_signal.keys()) ?? false;
+    if (remote.isMember || reserved) ; else {
       // anonymouse: remove the cid publish channel
       for (let ch of remote.retain_signal.keys()) {
         // console.log('cid retain_signal.keys:', ch )
@@ -10118,9 +11399,8 @@ class Manager {
       }
     }
     // CID retains live in the remote and go with it (after the '@$state' close above).
-    for (const message of remote.retain_signal.values()) this.retainBytes -= message.byteLength;
-    remote.retain_signal.clear();
-    remote.retainBytes = 0;
+    this.clearCidRetains(remote);
+    this.releaseAddress(remote);
 
 
     // Service lifecycle hook. Called directly: RPC permission/command checks do not apply to cleanup.
@@ -10199,16 +11479,22 @@ class Manager {
     }
   }
 
-  sender(tag, remote, message) {
-    if (encoder.encode(tag).byteLength > SIZE_LIMIT.TAG_LEN1) return ['err', 'Tag exceeds 255 UTF-8 bytes']
-    if ((this.server?.membersOnly ?? serverOption.membersOnly) && !remote.boho.isAuthorized) {
+  // Returns ['ok', count] or ['err', reason, SIGNAL_CODE] (the code answers a SIGNAL_REQ).
+  // tagBytes: the tag's length in the received frame (one byte, so never over the limit); without it
+  // (a tag made here) the tag is measured.
+  sender(tag, remote, message, tagBytes) {
+    if (tagBytes === undefined && encoder.encode(tag).byteLength > SIZE_LIMIT.TAG_LEN1) return ['err', 'Tag exceeds 255 UTF-8 bytes', SIGNAL_CODE.BAD_TAG]
+    if ((this.server?.membersOnly ?? serverOption.membersOnly) && !remote.isMember) {
       // console.log("### server reject client signal reason: [membersOnly]" ,tag, remote.cid  )
       remote.send(Buffer.from([IOMsg.AUTH_CLEAR]));
+      remote.endReason ??= 'members_only';
       remote.close();
-      return ['err', 'unAuthorized']
+      return ['err', 'unAuthorized', SIGNAL_CODE.DENIED]
     }
 
-    if (tag.indexOf('$') == 0) return ['err', 'prefix $ is reserved for userSet tag.']
+    if (tag.indexOf('$') == 0) return ['err', 'prefix $ is reserved for userSet tag.', SIGNAL_CODE.DENIED]
+    // '<channel>$who' is written by the server only (presence).
+    if (this.isWhoTag(tag) && this.presenceOptions.enabled) return ['err', '$who is written by the server', SIGNAL_CODE.DENIED]
 
     let cidIndex = tag.indexOf('@');
 
@@ -10224,13 +11510,13 @@ class Manager {
         }
         this.counters.hostRejected++;
         entry.host.counters.rejected++;
-        return ['err', 'Not accepted by the host']
+        return ['err', 'Not accepted by the host', SIGNAL_CODE.DENIED]
       }
       if (entry) {
         this.counters.hostDenied++;
         entry.host._denied(remote, tag);
         if (this.server?.listenerCount?.('host:denied')) this.server.emit('host:denied', remote, tag, entry.host.name);
-        return ['err', 'Tag is reserved by a host']
+        return ['err', 'Tag is reserved by a host', SIGNAL_CODE.DENIED]
       }
     }
     // A device whose policy also covers its publications: each subscriber is checked (see deliveryPolicy.js).
@@ -10241,28 +11527,39 @@ class Manager {
       // modify signalpack with cid_appneded tag.
       tag = remote.cid + tag;
       message = this.getNewSignalTagMessage(message, tag);
-      if (!message) return ['err', 'CID-prefixed tag exceeds 255 UTF-8 bytes']
+      if (!message) return ['err', 'CID-prefixed tag exceeds 255 UTF-8 bytes', SIGNAL_CODE.BAD_TAG]
 
     } else if (cidIndex > 0) {
       // uni-cast.  
-      let targetCId = tag.split('@')[0];
+      let targetCId = tag.slice(0, cidIndex);
       const target = this.cid2remote.get(targetCId);
       if (target && !deliveryAllowed(target, remote)) {
         // Same answer as an offline CID: a sender cannot tell it is blocked, or probe the policy.
         this.deliveryDenied(target, remote, 'unicast');
-        return ['err', 'Invalid cid']
+        return ['err', 'Invalid cid', SIGNAL_CODE.NO_TARGET]
       }
       if (target) {
         //rm cid from tag.
-        let ommitCIdTag = '@' + tag.split('@')[1];
+        // '@topic': up to a second '@', as before ('a@b@c' is sent as '@b').
+        const second = tag.indexOf('@', cidIndex + 1);
+        let ommitCIdTag = second < 0 ? tag.slice(cidIndex) : tag.slice(cidIndex, second);
         // console.log('uni-cast tag change from', tag, 'to' , ommitCIdTag )
+        // A receiver that asked for it (CAPS.SENDER) gets the sender's CID: SIGNAL_FROM. Not for E2E.
+        const from = (target.caps & CAPS.SENDER) && message[0] === IOMsg.SIGNAL && remote.cid
+          ? encoder.encode(remote.cid) : null;
         message = this.getNewSignalTagMessage(message, ommitCIdTag);
-        if (!message) return ['err', 'Tag exceeds 255 UTF-8 bytes']
+        if (!message) return ['err', 'Tag exceeds 255 UTF-8 bytes', SIGNAL_CODE.BAD_TAG]
+        if (from && from.byteLength <= 255) {
+          message = Buffer.concat([Buffer.from([IOMsg.SIGNAL_FROM, from.byteLength]), from, message.subarray(1)]);
+        }
         // console.log(`origin tag: ${tag} omitTag: ${this.getSignalTag(message)}`)
+        const skipped = target.peerRxLimitSkipped;
         target.send_enc_mode(message);
+        // Larger than the receiver's limit: not sent (see Remote.send).
+        if (target.peerRxLimitSkipped !== skipped) return ['err', 'Over the receive limit', SIGNAL_CODE.TOO_BIG]
         return ['ok', 1]
       }
-      return ['err', 'Invalid cid']
+      return ['err', 'Invalid cid', SIGNAL_CODE.NO_TARGET]
     } else ;
 
 
@@ -10307,7 +11604,9 @@ class Manager {
       remote.noticeQuota?.('deliveriesPerSec', remote.quota.deliveriesPerSec);
     }
     const sent = subscribers === 0 ? null : allowed === 0 ? 0 : this.deliver(tag, message, allowed, publisher);
-    if (sent === null) return ['err', 'No subscriber.']
+    if (sent === null) return ['err', 'No subscriber.', SIGNAL_CODE.NO_SUBSCRIBER]
+    // Subscribers exist but the publisher's deliveriesPerSec left none for this publish.
+    if (sent === 0 && allowed === 0 && wanted > 0) return ['err', 'Rate limited', SIGNAL_CODE.RATE_LIMITED]
     // The publisher's fanout left subscribers out: tell it once.
     if (fanout !== null && subscribers > fanout) remote.noticeQuota?.('fanout', fanout);
     return ['ok', sent]
@@ -10321,7 +11620,10 @@ class Manager {
     if (!remotes || remotes.size === 0) return null
     const limit = fanout === null ? remotes.size : Math.min(fanout, remotes.size);
     this.counters.quotaExcluded += remotes.size - limit;
+    // Retained signals to a subscriber with a long send queue are held, the newest per tag (slowPeer).
+    const coalesceBytes = tag.includes('$') ? this.slowPeerOptions.coalesceBytes : null;
     let sentCounter = 0;
+    let notSent = 0;
     for (const c of remotes) {
       if (sentCounter >= limit) break;
       if (publisher && !deliveryAllowed(publisher, c)) {
@@ -10329,11 +11631,82 @@ class Manager {
         continue
       }
       // change: from v4.x allow receiveSelfMessages.
+      if (coalesceBytes !== null && this.holdForSlowPeer(c, tag, message, coalesceBytes)) {
+        sentCounter++;
+        continue
+      }
+      const skipped = c.peerRxLimitSkipped;
       c.send_enc_mode(message);
       sentCounter++;
+      // Larger than that subscriber's receive limit: tried, not sent.
+      if (c.peerRxLimitSkipped !== skipped) notSent++;
     }
     this.counters.deliveryAttempts += sentCounter;
-    return sentCounter
+    return sentCounter - notSent
+  }
+
+  // ---- slow subscribers: the newest retained value only (serverOption.slowPeer)
+
+  get slowPeerOptions() {
+    return this.server?.slowPeer ?? serverOption.slowPeer
+  }
+
+  // Holds a retained signal for a subscriber whose unsent bytes are over the limit, or that still has
+  // held signals (so the values of one tag stay in order). True: held, nothing was written.
+  holdForSlowPeer(remote, key, message, limit) {
+    if (typeof remote.queuedBytes !== 'function' || remote._closing) return false
+    let pending = remote._pending;
+    if (pending?.size) this.flushSlowPeer(remote, limit);
+    if (!pending?.size && remote.queuedBytes() <= limit) return false
+    // One its receive buffer cannot take is left to send(), which counts and tells it.
+    if (remote.peerRxLimit !== null && message.byteLength > remote.peerRxLimit) return false
+    if (!pending) pending = remote._pending = new Map();
+    this.counters.coalesceHeld++;
+    if (pending.has(key)) this.counters.coalesceReplaced++;
+    pending.set(key, message); // a tag held before keeps its place in the order
+    this.watchSlowPeer(remote);
+    return true
+  }
+
+  // Sends what is held once the unsent bytes are under half the limit, in the order first held, and
+  // stops when they are over the limit again.
+  flushSlowPeer(remote, limit = this.slowPeerOptions.coalesceBytes) {
+    const pending = remote._pending;
+    if (!pending?.size) return this.slowPeers.delete(remote)
+    if (remote._closing || limit === null) {
+      pending.clear();
+      return this.slowPeers.delete(remote)
+    }
+    if (remote.queuedBytes() > limit / 2) return
+    for (const [key, message] of pending) {
+      pending.delete(key);
+      remote.send_enc_mode(message);
+      if (remote._closing || remote.queuedBytes() > limit) break
+    }
+    if (!pending.size || remote._closing) {
+      pending.clear();
+      this.slowPeers.delete(remote);
+    }
+  }
+
+  // The socket's 'drain' says when it took everything; the timer covers what drain does not tell
+  // (a queue that is shorter but not empty). The timer runs only while something is held.
+  watchSlowPeer(remote) {
+    this.slowPeers.add(remote);
+    if (!remote._drainWatched) {
+      remote._drainWatched = true;
+      const raw = remote.socketType === 'websocket' ? remote.socket._socket : remote.socket;
+      raw?.on?.('drain', () => this.flushSlowPeer(remote));
+    }
+    if (this.slowPeerTimer) return
+    this.slowPeerTimer = setInterval(() => {
+      for (const peer of this.slowPeers) this.flushSlowPeer(peer);
+      if (this.slowPeers.size === 0) {
+        clearInterval(this.slowPeerTimer);
+        this.slowPeerTimer = null;
+      }
+    }, 100);
+    this.slowPeerTimer.unref?.();
   }
 
   // A host's publication (Host.publish): full channel key, already packed.
@@ -10346,70 +11719,162 @@ class Manager {
 
 
   // Retained messages are stored as exact-size copies (a subarray would keep a whole socket chunk
-  // or 8 KiB Buffer pool slab alive), within an owner's budget and bytesTotal server-wide. A value
-  // that cannot be stored (size, count or budget) also removes the value it would replace, so a
-  // later subscriber never gets a stale one.
-  // A null limit is unlimited (the default for every budget, see serverOption.retain).
-  retainFits(message, freed, ownerBytes, budget) {
-    const { limitSize, bytesTotal } = this.retainOptions;
-    return (limitSize === null || limitSize > message.byteLength) &&
-      (budget === null || ownerBytes + message.byteLength <= budget) &&
-      (bytesTotal === null || this.retainBytes + message.byteLength - freed <= bytesTotal)
+  // or 8 KiB Buffer pool slab alive). Every budget is null (unlimited) by default, see
+  // serverOption.retain and the retain* limits of a quota profile. Three layers:
+  //   own:    the writer's value size, tags and bytes (its profile's retainSize/retainTags/retainBytes,
+  //           else retain.limitSize and the per-connection / per-owner budgets)
+  //   group:  all anonymous connections of one public address (retain.bytesPerAddress,
+  //           channelTagsPerAddress), or all connections of one account (profile retainAccountBytes)
+  //   server: retain.bytesTotal and limitCounter for everyone; within them anonymous writers hold at
+  //           most retain.bytesAnonymous and channelTagsAnonymous, so the rest is left to logins
+  // A value refused by the writer's own budget also removes the writer's value it would replace (a
+  // later subscriber never gets a stale one). A value refused by a shared budget (group, server)
+  // leaves the stored one: whoever filled a shared budget cannot erase what others retained.
+
+  // Who a connection's retained values are counted for; fixed while it holds values.
+  retainScope(remote) {
+    if (!remote) return NO_SCOPE // a host
+    if (remote.isAnonymous) {
+      const ip = remote.socket?._limitIp;
+      const counted = ip !== undefined && !this.addressLimiter.exempt(ip);
+      return { anonymous: true, groupKey: counted ? 'ip:' + ip : null }
+    }
+    return remote.uid ? { anonymous: false, groupKey: 'uid:' + remote.uid } : NO_SCOPE
+  }
+
+  // bytes and channel tags added to (or, negative, taken from) the server, class and group counts.
+  chargeRetain(scope, bytes, channelTags) {
+    this.retainBytes += bytes;
+    if (scope.anonymous) {
+      this.retainAnonymousBytes += bytes;
+      this.retainAnonymousChannelTags += channelTags;
+    }
+    if (!scope.groupKey) return
+    let group = this.retainGroups.get(scope.groupKey);
+    if (!group) this.retainGroups.set(scope.groupKey, group = { bytes: 0, channelTags: 0 });
+    group.bytes += bytes;
+    group.channelTags += channelTags;
+    if (group.bytes <= 0 && group.channelTags <= 0) this.retainGroups.delete(scope.groupKey);
+  }
+
+  // Do the shared budgets take a value of `size` from `scope` that frees `freed` bytes of `oldScope`
+  // (null: nothing replaced)? newChannelTag: it adds a channel tag to the server. The limits are read
+  // now (a running server's can be adjusted): an address's from the options, an account's from the
+  // writer's profile.
+  retainSharedFits(scope, size, freed, oldScope, newChannelTag, remote) {
+    const o = this.retainOptions;
+    if (!atMost(this.retainBytes + size - freed, o.bytesTotal)) return false
+    if (newChannelTag && !below(this.retain_messages.size, o.limitCounter)) return false
+    const channel = oldScope !== null || newChannelTag;
+    if (scope.anonymous) {
+      if (!atMost(this.retainAnonymousBytes + size - (oldScope?.anonymous ? freed : 0), o.bytesAnonymous ?? null)) return false
+      if (channel && !oldScope?.anonymous && !below(this.retainAnonymousChannelTags, o.channelTagsAnonymous ?? null)) return false
+    }
+    if (scope.groupKey) {
+      const group = this.retainGroups.get(scope.groupKey);
+      const same = oldScope?.groupKey === scope.groupKey;
+      const groupBytes = scope.anonymous ? o.bytesPerAddress ?? null : remote?.quota?.retainAccountBytes ?? null;
+      const groupTags = scope.anonymous ? o.channelTagsPerAddress ?? null : null;
+      if (!atMost((group?.bytes ?? 0) + size - (same ? freed : 0), groupBytes)) return false
+      if (channel && !same && !below(group?.channelTags ?? 0, groupTags)) return false
+    }
+    return true
+  }
+
+  // A retained value was not stored: counted, and its writer is told once (quota_exceeded, kind 'retain').
+  retainRefused(remote, shared) {
+    this.counters.retainRefused++;
+    if (shared) this.counters.retainSharedRefused++;
+    remote?.noticeQuota?.('retain', null);
   }
 
   retainCopy(message) {
     const copy = Buffer.allocUnsafeSlow(message.byteLength);
     copy.set(message);
-    this.retainBytes += copy.byteLength;
     return copy
   }
 
-  // A connection's CID retains go with it: within bytesPerConnection; limitCounter caps new tags.
+  // A connection's CID retains go with it.
   storeCidRetain(key, message, remote) {
+    const o = this.retainOptions, q = remote.quota ?? {};
     const map = remote.writableRetainSignal();
     const old = map.get(key);
     const freed = old?.byteLength ?? 0;
-    if ((old || below(map.size, this.retainOptions.limitCounter)) &&
-        this.retainFits(message, freed, remote.retainBytes - freed, this.retainOptions.bytesPerConnection)) {
+    const size = message.byteLength;
+    const scope = remote._retainScope ??= this.retainScope(remote);
+    const own = below(size, q.retainSize ?? o.limitSize) &&
+      (old || below(map.size, q.retainTags ?? o.limitCounter)) &&
+      atMost(remote.retainBytes - freed + size, q.retainBytes ?? o.bytesPerConnection);
+    if (own && this.retainSharedFits(scope, size, freed, old ? scope : null, false, remote)) {
       map.set(key, this.retainCopy(message));
-      this.retainBytes -= freed;
-      remote.retainBytes += message.byteLength - freed;
-    } else if (old) {
-      map.delete(key);
-      this.retainBytes -= freed;
-      remote.retainBytes -= freed;
+      this.chargeRetain(scope, size - freed, 0);
+      remote.retainBytes += size - freed;
+    } else {
+      this.retainRefused(remote, own);
+      if (old && !own) {
+        map.delete(key);
+        this.chargeRetain(scope, -freed, 0);
+        remote.retainBytes -= freed;
+      }
     }
+    if (map.size === 0) remote._retainScope = null;
+  }
+
+  // Drops a connection's CID retains (it closed, or logged in under another CID).
+  clearCidRetains(remote) {
+    if (remote.retainBytes) this.chargeRetain(remote._retainScope ?? NO_SCOPE, -remote.retainBytes, 0);
+    remote.retain_signal.clear();
+    remote.retainBytes = 0;
+    remote._retainScope = null;
+  }
+
+  // The address count of a closed connection, after its retained values were released (their
+  // scope reads the address).
+  releaseAddress(remote) {
+    const limitIp = remote.socket?._limitIp;
+    if (limitIp === undefined) return;
+    remote.socket._limitIp = undefined;
+    // One that never got a CID (a refused login, a Boho 2.x or broken client) counts as failed.
+    this.addressLimiter.closed(limitIp, !remote.cid);
   }
 
   // Channel retain owner: the last writer's account (an authenticated CID, shared by its
   // connections, so reconnecting does not reset its budget) or an anonymous writer's connection.
-  // Each owner holds at most tagsPerOwner tags and bytesPerOwner bytes.
-  retainOwner(key) {
+  // Each owner holds at most tagsPerOwner tags and bytesPerOwner bytes (or its profile's retainTags
+  // and retainBytes). scope: who a new owner record is counted for (retainScope).
+  retainOwner(key, scope = NO_SCOPE) {
     let owner = this.retainOwners.get(key);
-    if (!owner) this.retainOwners.set(key, owner = { key, bytes: 0, tags: new Set() });
+    if (!owner) this.retainOwners.set(key, owner = { key, bytes: 0, tags: new Set(), scope });
     return owner
   }
 
   // host: a Host (server.host) writing its own tag, with its own budget; remote is then null.
   storeChannelRetain(tag, message, remote, host = null) {
-    const owner = this.retainOwner(host ? host.retainOwnerKey
-      : remote.boho.isAuthorized ? 'cid:' + remote.cid : 'conn:' + remote.ssid);
-    const tagsPerOwner = host?.retainTags ?? this.retainOptions.tagsPerOwner;
-    const bytesPerOwner = host?.retainBytes ?? this.retainOptions.bytesPerOwner;
+    const o = this.retainOptions, q = remote?.quota ?? {};
+    const key = host ? host.retainOwnerKey : remote.isMember ? 'cid:' + remote.cid : 'conn:' + remote.ssid;
+    const owner = this.retainOwners.get(key) ?? this.retainOwner(key, this.retainScope(remote));
+    const tagsPerOwner = host ? host.retainTags ?? o.tagsPerOwner : q.retainTags ?? o.tagsPerOwner;
+    const bytesPerOwner = host ? host.retainBytes ?? o.bytesPerOwner : q.retainBytes ?? o.bytesPerOwner;
     const old = this.retain_messages.get(tag);
     const freed = old?.byteLength ?? 0;
-    const room = old || (below(this.retain_messages.size, this.retainOptions.limitCounter) &&
-      below(owner.tags.size, tagsPerOwner));
-    const ownerBytes = owner.bytes - (this.retain_owner.get(tag) === owner ? freed : 0);
-    if (room && this.retainFits(message, freed, ownerBytes, bytesPerOwner)) {
+    const size = message.byteLength;
+    const oldOwner = old ? this.retain_owner.get(tag) : null;
+    const mine = oldOwner === owner;
+    const own = below(size, host ? o.limitSize : q.retainSize ?? o.limitSize) &&
+      (mine || below(owner.tags.size, tagsPerOwner)) &&
+      atMost(owner.bytes - (mine ? freed : 0) + size, bytesPerOwner);
+    if (own && this.retainSharedFits(owner.scope, size, freed, old ? oldOwner?.scope ?? NO_SCOPE : null, !old, remote)) {
       if (old) this.releaseChannelRetain(tag, freed);
       this.retain_messages.set(tag, this.retainCopy(message));
-      owner.bytes += message.byteLength;
+      this.chargeRetain(owner.scope, size, 1);
+      owner.bytes += size;
       owner.tags.add(tag);
       this.retain_owner.set(tag, owner);
       this.retainOwners.set(owner.key, owner); // releasing may have removed it when it emptied
-    } else if (old) {
-      this.dropChannelRetain(tag);
+    } else {
+      this.retainRefused(remote, own);
+      // Only the writer's own value goes: another owner's stays (it cannot be erased by a failed write).
+      if (old && mine && !own) this.dropChannelRetain(tag);
     }
     if (owner.tags.size === 0) this.retainOwners.delete(owner.key);
   }
@@ -10427,7 +11892,8 @@ class Manager {
       return
     }
     this.retainOwners.delete(conn.key);
-    const pool = this.retainOwner('net:' + remote.HOME_CHANNEL);
+    // Same class and address as the connection, so the counts do not change.
+    const pool = this.retainOwner('net:' + remote.HOME_CHANNEL, conn.scope);
     const expires = performance$1.now() + grace;
     for (const tag of conn.tags) {
       pool.tags.add(tag);
@@ -10461,7 +11927,7 @@ class Manager {
     const owner = this.retain_owner.get(tag);
     this.retain_owner.delete(tag);
     this.retainExpiry.delete(tag);
-    this.retainBytes -= size;
+    this.chargeRetain(owner?.scope ?? NO_SCOPE, -size, -1);
     if (!owner) return
     owner.tags.delete(tag);
     owner.bytes -= size;
@@ -10472,13 +11938,20 @@ class Manager {
   // Tags over the quota's maxSubscriptions are left out and counted in subscriptionsRejected.
   subscribe(chArr, remote) {
     // Reading is closed to anonymous connections like sending (sender): same answer.
-    if ((this.server?.membersOnly ?? serverOption.membersOnly) && !remote.boho.isAuthorized) {
+    if ((this.server?.membersOnly ?? serverOption.membersOnly) && !remote.isMember) {
       remote.send(Buffer.from([IOMsg.AUTH_CLEAR]));
+      remote.endReason ??= 'members_only';
       remote.close();
       return false
     }
     const maxSubscriptions = remote.quota?.maxSubscriptions ?? null;
     chArr.forEach(tag => {
+      // No signal can have a longer tag (sender), so such a subscription would only hold memory.
+      if (tag.length > SIZE_LIMIT.TAG_LEN1 || encoder.encode(tag).byteLength > SIZE_LIMIT.TAG_LEN1) {
+        this.counters.subscriptionsRejected++;
+        remote.subscriptionsRejected = (remote.subscriptionsRejected ?? 0) + 1;
+        return
+      }
       if (tag.indexOf('#') === 0) {
         tag = remote.HOME_CHANNEL + tag;
       } else if (tag.includes('@')) {
@@ -10495,6 +11968,7 @@ class Manager {
       }
 
       // 1. set channel map
+      const joined = !remote.channels.has(tag);
       if (this.channel_map.has(tag)) {
         this.channel_map.get(tag).add(remote);
       } else {
@@ -10503,6 +11977,13 @@ class Manager {
 
       // 2.add to remote channels.
       remote.channels.add(tag);
+
+      // Presence: a '$who' subscriber gets the channel's list; the watchers of a channel hear who joined.
+      if (this.presenceOptions.enabled && this.isWhoTag(tag)) {
+        this.sendPresenceList(tag, remote);
+        return
+      }
+      if (joined) this.presenceChange(tag, remote, '+');
 
       // 3. send retain message if available.
       if (tag.includes('$')
@@ -10536,6 +12017,73 @@ class Manager {
     return remote.channels.size;
   }
 
+  // ---- presence: '<channel>$who' (serverOption.presence)
+
+  get presenceOptions() {
+    return this.server?.presence ?? serverOption.presence
+  }
+
+  /** A channel's member-list tag or key: ends with '$who' and is not a CID tag ('cid@topic'). */
+  isWhoTag(tag) {
+    return tag.endsWith('$who') && tag.length > 4 && !tag.includes('@')
+  }
+
+  /** The tag clients use for a channel key: 'CH:room' → 'room', '<home>#x' → '#x'. */
+  userTag(key) {
+    return key.startsWith(this.CHANNEL_PREFIX) ? key.slice(this.CHANNEL_PREFIX.length) : key.slice(key.indexOf('#'))
+  }
+
+  /** To the watchers of a channel (subscribers of its '$who'): '+cid' or '-cid', or '*<n>' over maxList. */
+  presenceChange(key, remote, sign, cid = remote.cid) {
+    const options = this.presenceOptions;
+    if (!options.enabled || !cid || key.includes('@') || this.isWhoTag(key)) return
+    const watchers = this.channel_map.get(key + '$who');
+    if (!watchers || watchers.size === 0) return
+    const size = this.channel_map.get(key)?.size ?? 0;
+    const text = size > options.maxList ? '*' + size : sign + cid;
+    const message = getSignalPack(this.userTag(key) + '$who', text);
+    for (const watcher of watchers) {
+      if (!watcher._closing) watcher.send_enc_mode(message);
+    }
+    this.counters.presenceSent = (this.counters.presenceSent ?? 0) + watchers.size;
+  }
+
+  /** A connection got another CID (login() on an anonymous one) and keeps its channels: '-old', '+new'. */
+  presenceRename(remote, oldCid) {
+    if (!this.presenceOptions.enabled) return
+    for (const key of remote.channels) {
+      this.presenceChange(key, remote, '-', oldCid);
+      this.presenceChange(key, remote, '+');
+    }
+  }
+
+  /** To one new watcher: '=cid,cid' (continued with '&cid,…' past 200 bytes or its receive limit), or '*<n>'. */
+  sendPresenceList(whoKey, remote) {
+    const options = this.presenceOptions;
+    if (!options.enabled) return
+    const tag = this.userTag(whoKey);
+    const members = this.channel_map.get(whoKey.slice(0, -4));
+    const size = members?.size ?? 0;
+    if (size > options.maxList) {
+      remote.send_enc_mode(getSignalPack(tag, '*' + size));
+      return
+    }
+    // Room for the list text in one message: 200 bytes, less for a small receive buffer. 32 bytes are
+    // left for the message header and, on an encrypted connection, what encryption adds (21 bytes): the
+    // receive limit is checked on the message as sent, and a piece over it would be skipped.
+    const room = remote.peerRxLimit ? Math.max(16, Math.min(200, remote.peerRxLimit - encoder.encode(tag).byteLength - 32)) : 200;
+    let text = '=';
+    for (const member of members ?? []) {
+      if (!member.cid) continue
+      if (text.length > 1 && encoder.encode(text).byteLength + 1 + encoder.encode(member.cid).byteLength > room) {
+        remote.send_enc_mode(getSignalPack(tag, text));
+        text = '&';
+      }
+      text += (text.length > 1 ? ',' : '') + member.cid;
+    }
+    remote.send_enc_mode(getSignalPack(tag, text));
+  }
+
   unsubscribe(chArr, remote) {
     //unsubscribe all channels of the remote.
     if (chArr.length == 1 && chArr[0] == "") {
@@ -10545,6 +12093,7 @@ class Manager {
           let remotes = this.channel_map.get(ch);
           remotes.delete(remote);
           if (remotes.size == 0) this.channel_map.delete(ch);
+          this.presenceChange(ch, remote, '-');
         }
       });
       remote.channels.clear();
@@ -10565,7 +12114,7 @@ class Manager {
         // delete manager map.
         if (this.channel_map.has(ch)) {
           let remotes = this.channel_map.get(ch);
-          remotes.delete(remote);
+          if (remotes.delete(remote)) this.presenceChange(ch, remote, '-');
           if (remotes.size == 0) this.channel_map.delete(ch);
         }
         remote.channels.delete(ch);
@@ -10585,7 +12134,10 @@ class Manager {
   // '?' + lowercase Crockford base32 (ANONYMOUS_CID_ALPHABET: no i, l, o, u), never one that is
   // online. Check and set run in the same synchronous turn (CID_REQ handler), so concurrent
   // requests cannot take the same CID. 4 characters normally; 8 if the short space keeps colliding.
-  issueAnonymousCid() {
+  // remote: may get an address CID (anonymousCid.mode 'address'); null: always a random one.
+  issueAnonymousCid(remote = null) {
+    const fromAddress = remote && this.anonymousCids?.issue(remote);
+    if (fromAddress) return fromAddress
     for (const [size, tries] of [[4, 8], [8, 8]]) {
       for (let i = 0; i < tries; i++) {
         let cid = '?';
@@ -10608,7 +12160,11 @@ class Manager {
 
   close() {
     this.metrics.close();
+    this.anonymousCids?.close();
     this.heartbeatStopped = true;
+    clearInterval(this.slowPeerTimer);
+    this.slowPeerTimer = null;
+    this.slowPeers.clear();
     clearTimeout(this.pingIntervalID);
     this.heartbeatPending.clear();
     for (const group of this.pingGroups) group.clear();
@@ -10616,7 +12172,9 @@ class Manager {
       clearInterval(this.statsIntervalID);
     }
 
+    this.connectionLogger?.stop();
     this.remotes.forEach(remote => {
+      remote.endReason ??= 'server_stop';
       remote.close();
     });
 
@@ -10627,6 +12185,10 @@ class Manager {
     this.retainOwners.clear();
     this.retainExpiry.clear();
     this.retainBytes = 0;
+    this.retainAnonymousBytes = 0;
+    this.retainAnonymousChannelTags = 0;
+    this.retainGroups.clear();
+    this.addressRemotes.clear();
     this.channel_map.clear();
 
   }
@@ -10667,7 +12229,7 @@ class ServerStats {
     const transports = { websocket: { total: 0, authenticated: 0 }, tcp: { total: 0, authenticated: 0 } };
     for (const peer of this.server.manager.remotes) {
       const transport = transports[peer.socketType === 'websocket' ? 'websocket' : 'tcp']; transport.total++;
-      if (peer.boho.isAuthorized) { authenticated++; transport.authenticated++; }
+      if (peer.boho.isAuthorized && !peer.resumed) { authenticated++; transport.authenticated++; }
       if (peer.socketType === 'websocket') websocket++;
       const queued = peer.socket.bufferedAmount ?? peer.socket.writableLength ?? 0;
       queuedBytes += queued; maxQueuedBytes = Math.max(maxQueuedBytes, queued);
@@ -10723,7 +12285,8 @@ const transportOf = remote => remote.socketType === 'websocket' ? 'websocket' : 
 const FAIL_KINDS = [
   ['NO ID', 'no_id'], ['NO KEY', 'no_key'], ['BOHO 2.x KEY', 'boho2_key'], ['hmac', 'wrong_key'],
   ['unknown auth.role', 'unknown_role'], ['unknown quota', 'unknown_quota'],
-  ['too many connections', 'too_many_connections'], ['duplicate login', 'duplicate'], ['unpack', 'bad_packet']
+  ['too many connections', 'too_many_connections'], ['duplicate login', 'duplicate'], ['unpack', 'bad_packet'],
+  ['DISABLED', 'disabled'], ['OLD KEY', 'old_key']
 ];
 function authFailKind(reason) {
   const text = String(reason ?? '');
@@ -10877,7 +12440,8 @@ class BohoAuth {
    *   onAuthEvent: called with { type, did, cid, uid, ip, oldIp, socketType, oldSocketType, reason, at }
    *   for 'replaced' (keepNew evicted the old connection) and 'duplicate_rejected' (keepOld), and
    *   { type: 'auth_fail', did, cid, uid, ip, socketType, reason: kind, at } for a failed login of an
-   *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key'). An unknown ID
+   *   ID that has an owner (authInfo.uid; kind from authFailKind, e.g. 'wrong_key', or 'disabled' for
+   *   the right key of an ID the key provider marks authInfo.disabled, 'old_key' for authInfo.oldKey). An unknown ID
    *   has no event: it is only counted in the summary.
    *   socketType/oldSocketType are 'websocket' or 'congsocket'.
    *   Errors and rejected promises are logged and never affect authentication.
@@ -11185,6 +12749,17 @@ class BohoAuth {
       if (STORED_KEY.test(key)) peer.boho.copy_key(Buffer.from(key, 'base64'));
       else peer.boho.set_key(key); // a provider that keeps the plain key
       let auth_res = peer.boho.verify_auth_req(auth_req);
+      // The key this ID had before its key was changed (authInfo.oldKey, the stored form; optional): refused
+      // as 'old_key' and, like 'disabled', not counted as a wrong login. A board that was not given the new
+      // key yet goes on trying, and must not get everyone at its address blocked.
+      if (!auth_res && typeof authInfo.oldKey === 'string' && STORED_KEY.test(authInfo.oldKey)) {
+        peer.boho.copy_key(Buffer.from(authInfo.oldKey, 'base64'));
+        if (peer.boho.verify_auth_req(auth_req)) {
+          peer._challengeUsed = true;
+          this.send_auth_fail(peer, 'OLD KEY:' + id, false, { id, authInfo });
+          return
+        }
+      }
       if (!auth_res) {
         this.send_auth_fail(peer, 'hmac dismatched', true, { id, authInfo });
         return
@@ -11193,6 +12768,14 @@ class BohoAuth {
       // A valid proof consumes this challenge even if account policy rejects it.
       // Reauthentication requires a new connection, never a replay-state reset.
       peer._challengeUsed = true;
+
+      // An ID its key provider has disabled (authInfo.disabled, e.g. a device its owner deleted): the
+      // right key is refused as 'disabled'. Not counted as a wrong login, since the key was right; with an
+      // owner (authInfo.uid) it is an 'auth_fail' event, so the owner can be told who still tries.
+      if (authInfo.disabled) {
+        this.send_auth_fail(peer, 'DISABLED:' + id, false, { id, authInfo });
+        return
+      }
 
       //4. role and quota. Checked before a duplicate login replaces the old connection.
       const role = resolveRole(authInfo.role);
@@ -11259,7 +12842,7 @@ class BohoAuth {
         } else {
           // accept new connection. stop the old connection by sending auth_clear signal.
           old.send(authClearSignal);
-          old.close();
+          peer.manager.replaceRemote(old);
         }
         this.emitAuthEvent({
           type: keepOld ? 'duplicate_rejected' : 'replaced',
@@ -11281,13 +12864,13 @@ class BohoAuth {
           manager.deliver(manager.CID_PREFIX + tag, getSignalPack(tag, 'close'), null);
         }
         // What it retained carries the old CID in its tag: dropped, the device publishes again when ready.
-        for (const message of peer.retain_signal.values()) manager.retainBytes -= message.byteLength;
-        peer.retain_signal.clear();
-        peer.retainBytes = 0;
+        manager.clearCidRetains(peer);
         manager.cid2remote.delete(peer.cid);
+        manager.anonymousCids?.drop(peer.cid); // a resume reservation of the anonymous CID ends here
       }
 
       //7. setting info.
+      const oldCid = peer.cid;
       peer.did = id;
       peer.cid = authInfo.cid;
       if (authInfo.uid) peer.uid = authInfo.uid;
@@ -11306,6 +12889,8 @@ class BohoAuth {
       //10. send ack.
       peer.send(auth_res);
       peer.setState(STATE.AUTH_RES);
+      // After AUTH_RES: the connection may watch the channel itself, and is sent encrypted messages from here.
+      if (oldCid && oldCid !== peer.cid) peer.manager.presenceRename(peer, oldCid);
       this.#fileLog({ event: 'ok', ...this.#peerOf(peer), id: cleanId(id), cid: peer.cid, role, ...(uid && { uid }) });
       return authInfo
     } catch (error) {
@@ -12175,13 +13760,6 @@ class Dashboard {
   }
 }
 
-const STATUS = {
-  OK: 0,
-  //0~127: success
-  //128~255: fail
-  ERROR: 255
-};
-
 /**
  * LocalKeyProvider.js
  *
@@ -12280,7 +13858,8 @@ function integer(name, value, min, max = Number.MAX_SAFE_INTEGER) {
 const positive = (name, value) => integer(name, value, 1);
 const nonNegative = (name, value) => integer(name, value, 0);
 const positiveOrNull = (name, value) => value === null ? null : positive(name, value);
-const QUOTA_LIMITS = ['maxMessageBytes', 'fanout', 'msgPerSec', 'bytesPerSec', 'maxConnections', 'maxSubscriptions', 'deliveriesPerSec'];
+const QUOTA_LIMITS = ['maxMessageBytes', 'fanout', 'msgPerSec', 'bytesPerSec', 'maxConnections', 'maxSubscriptions', 'deliveriesPerSec',
+  'msgBurst', 'bytesBurst', 'maxBufferedBytes', 'retainSize', 'retainTags', 'retainBytes', 'retainAccountBytes'];
 
 // This Server's quota profiles: the defaults with each given profile merged over its default
 // (a new name starts from no limits). Every limit is a positive integer or null (unlimited).
@@ -12346,6 +13925,8 @@ class Server extends require$$0$3 {
    *   options.maxPayload: largest WebSocket message and CongSocket frame in bytes (default 32 MiB).
    *   options.maxBufferedBytes: close a peer whose unsent data exceeds this (default 64 MiB).
    *   options.membersOnly: only authenticated connections may send signals or subscribe.
+   *   options.capabilities: { signalResult, sender, rxSkipNotice } protocol features offered to
+   *   clients that ask for them (all true by default).
    *   options.connectionLimits: { newPerAddressPerMin, failedPerAddressPerMin, maxPerAddress,
    *   msgPerAddressPerSec, bytesPerAddressPerSec, windowMs, exempt } per public address, merged over
    *   serverOption.connectionLimits (all 0 = off by default); false turns them off.
@@ -12387,7 +13968,8 @@ class Server extends require$$0$3 {
     // retain and quotas may be adjusted on a running server, e.g. server.quotas.basic.fanout = 50.
     this.retain = group('retain', options.retain, {
       enabled: boolean, limitSize: positiveOrNull, limitCounter: positiveOrNull, tagsPerOwner: positiveOrNull,
-      bytesPerOwner: positiveOrNull, anonymousGraceMs: nonNegative, bytesPerConnection: positiveOrNull, bytesTotal: positiveOrNull });
+      bytesPerOwner: positiveOrNull, anonymousGraceMs: nonNegative, bytesPerConnection: positiveOrNull, bytesTotal: positiveOrNull,
+      bytesPerAddress: positiveOrNull, channelTagsPerAddress: positiveOrNull, bytesAnonymous: positiveOrNull, channelTagsAnonymous: positiveOrNull });
     this.quotas = quotaProfiles(options.quotas);
     this.anonymousQuota = options.anonymousQuota !== undefined ? options.anonymousQuota : serverOption.anonymousQuota;
     if (this.anonymousQuota !== null && !Object.hasOwn(this.quotas, this.anonymousQuota)) {
@@ -12410,6 +13992,28 @@ class Server extends require$$0$3 {
       throw new RangeError("trustProxy must be true, false, 'private' or a positive integer");
     }
     this.membersOnly = boolean('membersOnly', options.membersOnly ?? serverOption.membersOnly);
+    // Channel member lists ('<channel>$who'); see serverOption.presence.
+    this.presence = Object.freeze(group('presence', options.presence, { enabled: boolean, maxList: positive }));
+    // Slow subscribers get the newest retained value only; see serverOption.slowPeer.
+    this.slowPeer = Object.freeze(group('slowPeer', options.slowPeer, { coalesceBytes: positiveOrNull }));
+    // Protocol features offered to clients (CAPS); see serverOption.capabilities.
+    this.capabilities = Object.freeze(group('capabilities', options.capabilities,
+      { signalResult: boolean, sender: boolean, rxSkipNotice: boolean }));
+    // Anonymous CID form and resume; see serverOption.anonymousCid.
+    this.anonymousCid = Object.freeze(group('anonymousCid', options.anonymousCid, {
+      mode: (name, value) => { if (value !== 'random' && value !== 'address') throw new RangeError(`${name} must be 'random' or 'address'`) },
+      secret: (name, value) => {
+        if (value === null) return
+        const size = typeof value === 'string' ? Buffer.byteLength(value) : value instanceof Uint8Array ? value.byteLength : -1;
+        if (size < 16) throw new RangeError(`${name} must be a string or bytes of 16 bytes or more`)
+      },
+      resume: boolean, graceMs: nonNegative, maxReservedPerAddress: positiveOrNull }));
+    if (this.anonymousCid.mode === 'address' && this.anonymousCid.secret === null) {
+      throw new RangeError("anonymousCid.secret is required with anonymousCid.mode 'address'")
+    }
+    if (this.anonymousCid.resume && this.anonymousCid.mode !== 'address') {
+      throw new RangeError("anonymousCid.resume needs anonymousCid.mode 'address'")
+    }
     // Per-address connection limits (AddressLimiter); adjustable later on server.connectionLimits.
     this.connectionLimits = connectionLimits(options.connectionLimits, serverOption.connectionLimits);
     this.serviceNames = new Set();
@@ -12632,11 +14236,11 @@ class Server extends require$$0$3 {
     this.on(service, (remote, req) => {
       try {
         if (!service_module.checkPermission(remote, req)) {
-          remote.response(req.mid, STATUS.ERROR, "NO_PERMISSION.");
+          remote.response(req.mid, STATUS.DENIED, "NO_PERMISSION.");
           return;
         }
         if (!service_module.commands.includes(req.topic)) {
-          remote.response(req.mid, STATUS.ERROR, "UNKNOWN_COMMAND");
+          remote.response(req.mid, STATUS.NOT_FOUND, "UNKNOWN_COMMAND");
           return;
         }
         // Keep synchronous invocation and the service receiver; also observe async failures.
@@ -13069,10 +14673,13 @@ const COMMANDS = [
   'GET', 'SET', 'HGETALL', 'HGET', 'HSET', 'SADD', 'SISMEMBER',
   'SMEMBERS', 'EXISTS', 'SREM', 'DEL', 'KEYS', 'SCAN', 'SAVE',
   'LPUSH', 'LTRIM', 'LRANGE', 'LINDEX', 'LSET', 'EXPIRE',
+  'INCR', 'TTL', 'RPOP',
   'get', 'set', 'hGetAll', 'hGet', 'hSet', 'sAdd', 'sIsMember',
   'sMembers', 'exists', 'sRem', 'del', 'keys', 'scan', 'save',
-  'lPush', 'lTrim', 'lRange', 'lIndex', 'lSet', 'expire'
+  'lPush', 'lTrim', 'lRange', 'lIndex', 'lSet', 'expire',
+  'incr', 'ttl', 'rPop'
 ];
+// INCR and TTL (counters with an expiry) and RPOP added 2026-12-04: a redis-service from before then refuses them.
 
 class RedisService {
   /**
@@ -13113,4 +14720,4 @@ class RedisService {
 
 const version = pkg.version;
 
-export { mt as Boho, BohoAuth, CongRx, ENC_MODE, FileKeyProvider, FileLogger, IOWS as IO, IOCongSocket, IOMsg, LocalKeyProvider, $$1 as MBP, PAYLOAD_TYPE, ROLES, RedisKeyProvider, RedisService, SIZE_LIMIT, STATE, STATUS$1 as STATUS, Server, StringKeyProvider, checkLoginId, defaultQuota, delay, getIPv4HexString, getLocalAddress, getPayloadFromSignalPack, getSignalPack, hasRole, isPrivateIP, numberWithCommas, pack, parsePayload, replyService, serverOption, sudoService, version };
+export { mt as Boho, BohoAuth, CAPS, CongRx, ENC_MODE, FileKeyProvider, FileLogger, IOWS as IO, IOCongSocket, IOMsg, LocalKeyProvider, $$1 as MBP, PAYLOAD_TYPE, QUOTA_FIELDS, ROLES, RedisKeyProvider, RedisService, SIGNAL_CODE, SIZE_LIMIT, STATE, STATUS, Server, StringKeyProvider, checkLoginId, defaultQuota, delay, getIPv4HexString, getLocalAddress, getPayloadFromSignalPack, getSignalPack, hasRole, isPrivateIP, numberWithCommas, pack, parsePayload, replyService, serverOption, sudoService, version };

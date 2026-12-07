@@ -16,10 +16,13 @@ const COMMANDS = [
   'GET', 'SET', 'HGETALL', 'HGET', 'HSET', 'SADD', 'SISMEMBER',
   'SMEMBERS', 'EXISTS', 'SREM', 'DEL', 'KEYS', 'SCAN', 'SAVE',
   'LPUSH', 'LTRIM', 'LRANGE', 'LINDEX', 'LSET', 'EXPIRE',
+  'INCR', 'TTL', 'RPOP',
   'get', 'set', 'hGetAll', 'hGet', 'hSet', 'sAdd', 'sIsMember',
   'sMembers', 'exists', 'sRem', 'del', 'keys', 'scan', 'save',
-  'lPush', 'lTrim', 'lRange', 'lIndex', 'lSet', 'expire'
+  'lPush', 'lTrim', 'lRange', 'lIndex', 'lSet', 'expire',
+  'incr', 'ttl', 'rPop'
 ]
+// INCR and TTL (counters with an expiry) and RPOP added 2026-12-04: a redis-service from before then refuses them.
 
 export class RedisService {
   /**

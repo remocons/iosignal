@@ -98,7 +98,9 @@ export class IOCongSocket extends IOCore {
       this.txCounter++;
       this.txBytes += packData.byteLength;
       this.lastTxRxTime = Date.now();
+      return true
     }
+    return false
   }
 
 }

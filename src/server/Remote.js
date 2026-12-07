@@ -3,7 +3,7 @@ import { isIP, isIPv4 } from 'node:net';
 import { pack, CongParser } from '../client/CongFrame.js'
 import { RemoteCore } from './RemoteCore.js';
 import { serverOption } from './serverOption.js';
-import { IOMsg } from '../common/constants.js';
+import { IOMsg, CAPS } from '../common/constants.js';
 import * as util from '../common/util.js'
 
 const decoder = new TextDecoder()
@@ -95,6 +95,7 @@ export class Remote extends RemoteCore {
 
 
     if (this.socketType === 'websocket') {
+      this.refreshRxFrameLimit();
       if (serverOption.debug.slow) {
         socket.on("message", this.onTimeDelayMessage.bind(this));
       } else {
@@ -164,6 +165,7 @@ export class Remote extends RemoteCore {
         this.manager.attackLogger.log(attackMsg)
       }
 
+      this.endReason ??= 'bad_packet';
       this.close(true);
     }
   }
@@ -179,8 +181,16 @@ export class Remote extends RemoteCore {
   }
 
   // Called after the quota changes (e.g. on successful auth).
+  // WebSocket: the ws receiver would otherwise buffer a message up to the Server's maxPayload before
+  // rxQuotaChecker sees it. Its own ceiling is twice the quota's, so a message a little over the
+  // quota is still answered OVER_SIZE; a larger one closes the socket (1009) without being buffered.
   refreshRxFrameLimit() {
     if (this.congRx) this.congRx.maxFrameSize = this.rxFrameLimit();
+    const receiver = this.socket?._receiver;
+    if (receiver && typeof receiver._maxPayload === 'number') {
+      const maxPayload = this.manager.server?.maxPayload ?? serverOption.maxPayload;
+      receiver._maxPayload = Math.min(maxPayload, this.rxFrameLimit() * 2);
+    }
   }
 
   // The frame was skipped unbuffered; same response as rxQuotaChecker, except that a
@@ -189,6 +199,7 @@ export class Remote extends RemoteCore {
     if (this._closing) return;
     if (!this.cid) {
       this.manager.attackLogger?.log(`> ${this.ssid} ${this.ip} OVERSIZE ${payloadSize}`)
+      this.endReason ??= 'bad_packet';
       this.close(true);
       return;
     }
@@ -245,13 +256,20 @@ export class Remote extends RemoteCore {
     }
   }
 
+  // Bytes written to the socket that the peer has not taken yet.
+  queuedBytes() {
+    return this.socket.bufferedAmount ?? this.socket.writableLength ?? 0;
+  }
+
   // A peer that stops reading would otherwise grow its send queue without limit.
   recordTxQueue() {
     const queued = this.socket.bufferedAmount ?? this.socket.writableLength ?? 0;
     if (queued > this.txQueuePeakBytes) this.txQueuePeakBytes = queued;
-    const limit = this.manager.server?.maxBufferedBytes ?? serverOption.maxBufferedBytes;
+    const limit = this.quota?.maxBufferedBytes ?? this.manager.server?.maxBufferedBytes ?? serverOption.maxBufferedBytes;
     if (queued > limit) {
       console.log(`slow peer #${this.ssid} cid:${this.cid} has ${queued} unsent bytes: closing`)
+      if (!this._closing) this.manager.counters.slowPeerClosed++;
+      this.endReason ??= 'slow_peer';
       this.close(true);
     }
   }
@@ -264,6 +282,15 @@ export class Remote extends RemoteCore {
     if (this.peerRxLimit !== null && message.byteLength > this.peerRxLimit) {
       this.peerRxLimitSkipped++;
       this.manager.counters.peerRxLimitSkipped++;
+      // Told to a client that asked (CAPS.RX_SKIP_NOTICE): [RX_SKIPPED][size u32 LE], once in 10 s.
+      if (this.caps & CAPS.RX_SKIP_NOTICE) {
+        const now = performance.now();
+        if (!this._rxSkipNoticeAt || now - this._rxSkipNoticeAt >= 10000) {
+          this._rxSkipNoticeAt = now;
+          const size = message.byteLength;
+          this.send(Buffer.from([IOMsg.RX_SKIPPED, size & 0xff, size >>> 8 & 0xff, size >>> 16 & 0xff, size >>> 24 & 0xff]));
+        }
+      }
       return;
     }
     // console.log(`<-S [${IOMsg[ message[0]]}]`)

@@ -4,14 +4,16 @@ import { normalizeIP } from './Remote.js'
 
 const MAX_ADDRESSES = 10000 // tracked public addresses; past windows are forgotten first
 
-const LIMIT_KEYS = ['newPerAddressPerMin', 'failedPerAddressPerMin', 'maxPerAddress', 'windowMs', 'msgPerAddressPerSec', 'bytesPerAddressPerSec']
+const LIMIT_KEYS = ['newPerAddressPerMin', 'failedPerAddressPerMin', 'maxPerAddress', 'windowMs', 'msgPerAddressPerSec', 'bytesPerAddressPerSec',
+  'msgBurstPerAddress', 'maxAnonymousPerAddress', 'anonymousPenaltyCount', 'anonymousPenaltyMs']
 
 /**
  * Checks a limits object ({ newPerAddressPerMin, failedPerAddressPerMin, maxPerAddress, windowMs,
  * exempt }) and returns a copy. A count of 0 turns that limit off; windowMs is at least 1000.
  */
 export function connectionLimits(given, defaults) {
-  if (given === false) return { ...defaults, newPerAddressPerMin: 0, failedPerAddressPerMin: 0, maxPerAddress: 0, msgPerAddressPerSec: 0, bytesPerAddressPerSec: 0, exempt: [] }
+  if (given === false) return { ...defaults, newPerAddressPerMin: 0, failedPerAddressPerMin: 0, maxPerAddress: 0, msgPerAddressPerSec: 0, bytesPerAddressPerSec: 0,
+    maxAnonymousPerAddress: 0, anonymousPenaltyCount: 0, exempt: [] }
   if (given !== undefined && (given === null || typeof given !== 'object')) {
     throw new TypeError('connectionLimits must be an object or false')
   }
@@ -47,7 +49,7 @@ export function connectionLimits(given, defaults) {
 export class AddressLimiter {
   /**
    * @param {() => object} getLimits returns the limits in force (see connectionLimits)
-   * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open', count: number, ms: number) => any }} [options]
+   * @param {{ onLimit?: (ip: string, reason: 'new' | 'failed' | 'open' | 'anonymous' | 'penalty', count: number, ms: number) => any }} [options]
    *   onLimit: called once when an address starts being limited (ms: for how long; 0 for 'open').
    */
   constructor(getLimits, { onLimit } = {}) {
@@ -56,18 +58,51 @@ export class AddressLimiter {
     this.addresses = new Map() // ip -> { since, created, failed, open, until, reason }
     this.refused = { new: 0, failed: 0, open: 0 } // cumulative
     this.rateLimited = 0 // messages dropped by msgPerAddressPerSec / bytesPerAddressPerSec (takeRate)
+    this.penalties = 0   // anonymous penalties started (cumulative)
   }
 
   #exempt(ip, limits) {
     return typeof ip !== 'string' || !ip || isPrivateIP(ip) || limits.exempt.includes(ip)
   }
 
+  /** An address that is never counted: loopback, private, or in connectionLimits.exempt. */
+  exempt(ip) {
+    return this.#exempt(ip, this.getLimits())
+  }
+
+  /**
+   * The anonymous connections of ip went over their shared rate. Each second in which that happens
+   * counts once; anonymousPenaltyCount of them within windowMs start a penalty of anonymousPenaltyMs,
+   * during which the address gets no new anonymous connection (see penalized). Returns true when the
+   * penalty starts now.
+   */
+  #noteOver(ip, entry, limits, now) {
+    const count = limits.anonymousPenaltyCount || 0
+    if (!count) return false
+    if (entry.penaltyUntil > now) return false
+    const second = Math.floor(now / 1000)
+    entry.overSeconds = (entry.overSeconds ?? []).filter(s => (second - s) * 1000 < limits.windowMs)
+    if (entry.overSeconds.at(-1) === second) return false
+    entry.overSeconds.push(second)
+    if (entry.overSeconds.length < count) return false
+    entry.overSeconds = []
+    entry.penaltyUntil = now + limits.anonymousPenaltyMs
+    this.penalties++
+    this.#notify(ip, 'penalty', count, limits.anonymousPenaltyMs)
+    return true
+  }
+
+  /** Is ip under an anonymous penalty now? Kept while the address has open connections. */
+  penalized(ip, now = Date.now()) {
+    return (this.addresses.get(ip)?.penaltyUntil ?? 0) > now
+  }
+
   // The entry of an address, its window renewed when it has passed (open connections stay counted).
   #entry(ip, limits, now, create) {
     let entry = this.addresses.get(ip)
     if (entry && now - entry.since >= limits.windowMs) {
-      if (!entry.open) { this.addresses.delete(ip); entry = undefined }
-      else Object.assign(entry, { since: now, created: 0, failed: 0, until: 0, reason: null, openNoted: false })
+      if (!entry.open && !(entry.penaltyUntil > now)) { this.addresses.delete(ip); entry = undefined }
+      else Object.assign(entry, { since: now, created: 0, failed: 0, until: 0, reason: null, openNoted: false, anonymousNoted: false })
     }
     if (!entry && create) {
       if (this.addresses.size >= MAX_ADDRESSES) this.#prune(limits, now)
@@ -78,7 +113,7 @@ export class AddressLimiter {
   }
 
   #prune(limits, now) {
-    for (const [ip, e] of this.addresses) if (!e.open && now - e.since >= limits.windowMs) this.addresses.delete(ip)
+    for (const [ip, e] of this.addresses) if (!e.open && now - e.since >= limits.windowMs && !(e.penaltyUntil > now)) this.addresses.delete(ip)
     if (this.addresses.size >= MAX_ADDRESSES) for (const [ip, e] of this.addresses) if (!e.open) this.addresses.delete(ip)
   }
 
@@ -154,27 +189,36 @@ export class AddressLimiter {
    * it may pass, else the limit it went over ('msgPerAddressPerSec' | 'bytesPerAddressPerSec'). Token
    * buckets holding one second, kept on the address's entry while it has open connections.
    */
-  takeRate(ip, bytes, now = performance.now()) {
+  takeRate(ip, bytes, now = performance.now(), wallNow = Date.now()) {
     const limits = this.getLimits()
     const msgLimit = limits.msgPerAddressPerSec || 0
     const byteLimit = limits.bytesPerAddressPerSec || 0
     if ((!msgLimit && !byteLimit) || this.#exempt(ip, limits)) return null
     const entry = this.addresses.get(ip)
     if (!entry) return null
+    const msgBurst = Math.max(limits.msgBurstPerAddress || 0, msgLimit) // what the message bucket holds
     if (entry.rateAt === undefined) {
-      entry.msgTokens = msgLimit
+      entry.msgTokens = msgBurst
       entry.byteTokens = byteLimit
     } else {
       const seconds = Math.max(0, now - entry.rateAt) / 1000
-      if (msgLimit) entry.msgTokens = Math.min(msgLimit, entry.msgTokens + seconds * msgLimit)
+      if (msgLimit) entry.msgTokens = Math.min(msgBurst, entry.msgTokens + seconds * msgLimit)
       if (byteLimit) entry.byteTokens = Math.min(byteLimit, entry.byteTokens + seconds * byteLimit)
     }
     entry.rateAt = now
-    if (msgLimit && entry.msgTokens < 1) { this.rateLimited++; return 'msgPerAddressPerSec' }
-    if (byteLimit && entry.byteTokens < Math.min(bytes, byteLimit)) { this.rateLimited++; return 'bytesPerAddressPerSec' }
+    if (msgLimit && entry.msgTokens < 1) { this.rateLimited++; this.#noteOver(ip, entry, limits, wallNow); return 'msgPerAddressPerSec' }
+    if (byteLimit && entry.byteTokens < Math.min(bytes, byteLimit)) { this.rateLimited++; this.#noteOver(ip, entry, limits, wallNow); return 'bytesPerAddressPerSec' }
     if (msgLimit) entry.msgTokens -= 1
     if (byteLimit) entry.byteTokens -= bytes
     return null
+  }
+
+  /** Calls onLimit('anonymous') once per window for an address at maxAnonymousPerAddress. */
+  noteAnonymousFull(ip, count) {
+    const entry = this.addresses.get(ip)
+    if (!entry || entry.anonymousNoted) return
+    entry.anonymousNoted = true
+    this.#notify(ip, 'anonymous', count, 0)
   }
 
   /** Open connections counted for an address (0 for an exempt one). */
